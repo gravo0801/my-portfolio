@@ -11,16 +11,11 @@ function allowedOrigins() {
     process.env.PUBLIC_APP_ORIGIN,
     process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null,
     "https://my-portfolio-blue-pi-68.vercel.app",
-    "http://localhost:5173",
-    "http://localhost:5174",
-    "http://localhost:5175",
-    "http://127.0.0.1:5173",
-    "http://127.0.0.1:5174",
-    "http://127.0.0.1:5175",
   ].filter(Boolean);
 }
 
 function isAllowedLocal(origin) {
+  if (process.env.NODE_ENV === "production" || ["preview","production"].includes(process.env.VERCEL_ENV)) return false;
   return /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin || "");
 }
 
