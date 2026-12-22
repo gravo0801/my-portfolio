@@ -1,3 +1,4 @@
+import { dailyReturn, generalSale, accountPrefix, needsLedger, fingerprint, guardedWrite, preserveOriginal } from "./portfolio-safety.js";
 import DepositManager from "./DepositManager.jsx";
 import useDeposits from "./useDeposits.js";
 import FxPerformanceCard from "./FxPerformanceCard.jsx";
@@ -362,64 +363,6 @@ const normalizeContribObject = (obj) => {
       .map(([key, value]) => [key, normalizeContribNumber(value, NaN)])
       .filter(([, value]) => Number.isFinite(value))
   );
-};
-const readLocalObject = (key) => {
-  try {
-    if (typeof localStorage === "undefined") return {};
-    const raw = localStorage.getItem(key);
-    const parsed = raw ? JSON.parse(raw) : {};
-    return normalizeContribObject(parsed);
-  } catch { return {}; }
-};
-const readLocalNumber = (key) => {
-  try {
-    if (typeof localStorage === "undefined") return null;
-    const raw = localStorage.getItem(key);
-    if (raw == null || raw === "") return null;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : null;
-  } catch { return null; }
-};
-const withLegacyIsaContrib = (data, type) => {
-  const out = normalizeContribObject(data);
-  const legacy = readLocalNumber(type === "limit" ? "pm_isa_limit" : "pm_isa_amount");
-  if (legacy != null && out.ISA == null) out.ISA = legacy;
-  return out;
-};
-const loadInitialContribLimits = () => withLegacyIsaContrib(readLocalObject("pm_contrib_limits"), "limit");
-const loadInitialContribAmounts = () => withLegacyIsaContrib(readLocalObject("pm_contrib_amounts"), "amount");
-const readContribBackup = (key) => {
-  try {
-    if (typeof localStorage === "undefined") return {};
-    const raw = localStorage.getItem("pm_bk_" + key);
-    if (!raw) return {};
-    const { data, ts } = JSON.parse(raw);
-    if (!ts || (Date.now() - ts) / 60000 > 43200) return {};
-    return normalizeContribObject(data);
-  } catch { return {}; }
-};
-const mergeContribState = (remote, current, key, legacyType) => {
-  const hasRemote = remote && typeof remote === "object" && !Array.isArray(remote) && Object.keys(remote).length > 0;
-  const local = legacyType === "limit" ? loadInitialContribLimits() : loadInitialContribAmounts();
-  const backup = readContribBackup(key);
-  const base = normalizeContribObject({ ...local, ...backup, ...(current || {}) });
-  if (!hasRemote) return base;
-  const remoteSafe = normalizeContribObject(remote);
-  const baseTs = base._updatedAt || 0;
-  const remoteTs = remoteSafe._updatedAt || 0;
-  return baseTs > remoteTs
-    ? normalizeContribObject({ ...remoteSafe, ...base })
-    : normalizeContribObject({ ...base, ...remoteSafe });
-};
-const persistContribLocal = (storageKey, backupKey, data) => {
-  try {
-    if (typeof localStorage === "undefined") return;
-    const safe = normalizeContribObject(data);
-    localStorage.setItem(storageKey, JSON.stringify(safe));
-    localStorage.setItem("pm_bk_" + backupKey, JSON.stringify({ data:safe, ts:Date.now() }));
-    if (storageKey === "pm_contrib_limits" && safe.ISA != null) localStorage.setItem("pm_isa_limit", String(safe.ISA));
-    if (storageKey === "pm_contrib_amounts" && safe.ISA != null) localStorage.setItem("pm_isa_amount", String(safe.ISA));
-  } catch {}
 };
 const fmtPrice = (n, cur) => cur === "KRW" ? Math.round(n).toLocaleString("ko-KR") + "₩" : "$" + Number(n).toLocaleString("en-US", { minimumFractionDigits:2, maximumFractionDigits:2 });
 const fmtPct = (n) => (n >= 0 ? "+" : "") + Number(n).toFixed(2) + "%";
@@ -897,10 +840,10 @@ async function fetchYahoo(ticker) {
 async function fetchCrypto(ticker) {
   try {
     const id = CRYPTO_IDS[ticker.toUpperCase()] || ticker.toLowerCase();
-    const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd&include_24hr_change=true`);
+    const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=krw&include_24hr_change=true`);
     const d = await r.json();
     const info = d[id];
-    return info ? { price: info.usd, changePercent: info.usd_24h_change, currency: "USD" } : null;
+    return info ? { price: info.krw, changePercent: info.krw_24h_change, currency: "KRW" } : null;
   } catch { return null; }
 }
 
@@ -1377,9 +1320,9 @@ function firebaseList(val) {
   return [];
 }
 
-function loadTradeCleanupBackup() {
+function loadTradeCleanupBackup(prefix) {
   try {
-    const parsed = JSON.parse(localStorage.getItem(TRADE_CLEANUP_BACKUP_KEY) || "null");
+    const parsed = JSON.parse(localStorage.getItem(prefix + TRADE_CLEANUP_BACKUP_KEY) || "null");
     return Array.isArray(parsed?.records) && parsed.records.length ? parsed : null;
   } catch {
     return null;
@@ -1403,53 +1346,12 @@ async function openPortfolioSession(rawKey) {
   const legacyPath = `users/${syncKey}`;
   const now = Date.now();
 
-  let user = null;
-  let uid = "";
-  try {
-    user = await ensureFirebaseUser();
-    uid = user?.uid || "";
-  } catch (error) {
-    console.warn("[portfolio] Firebase Auth unavailable; using legacy sync path.", error);
-  }
-
-  if (!uid) {
-    const legacySnap = await window.firebaseDB.get(dbRef(legacyPath)).catch(() => null);
-    const legacy = legacySnap?.val?.();
-    if (!legacy) {
-      await dbSet(legacyPath, {
-        ping: true,
-        _meta: {
-          createdAt: now,
-          lastLoginAt: now,
-          authMode: "legacy-key",
-          maskedSyncKey: maskSyncKey(syncKey),
-        },
-      });
-    } else {
-      await dbUpdate(`${legacyPath}/_meta`, {
-        lastLoginAt: now,
-        authMode: legacy?._meta?.authMode || "legacy-key",
-        maskedSyncKey: maskSyncKey(syncKey),
-      }).catch(() => {});
-    }
-
-    try {
-      localStorage.setItem("pm_synckey", syncKey);
-      localStorage.setItem("pm_sync_hash", syncKey);
-      localStorage.setItem("pm_data_path", legacyPath);
-      localStorage.setItem("pm_auth_mode", "legacy-key");
-      localStorage.removeItem("pm_user_uid");
-    } catch {}
-
-    return { syncKey, dataKey: syncKey, dataPath: legacyPath, uid: "", authMode: "legacy-key" };
-  }
+  const uid = (await ensureFirebaseUser())?.uid;
+  if (!uid) throw new Error("인증 연결을 확인하고 다시 시도해 주세요.");
 
   await dbUpdate(`keyMap/${dataKey}`, {
-    ownerUid: uid,
-    maskedSyncKey: maskSyncKey(syncKey),
-    lastLoginAt: now,
     [`members/${uid}`]: true,
-  }).catch(() => {});
+  });
 
   const [currentSnap, legacySnap] = await Promise.all([
     window.firebaseDB.get(dbRef(dataPath)),
@@ -1458,9 +1360,14 @@ async function openPortfolioSession(rawKey) {
   const current = currentSnap?.val?.();
   const legacy = legacySnap?.val?.();
 
+  try {
+    await preserveOriginal(dataPath, current || legacy);
+  } catch {
+    throw new Error("이 기기에 업데이트 전 백업을 저장하지 못했습니다. 브라우저 저장 공간을 확인해 주세요.");
+  }
   if (!current) {
     const migrated = legacy && typeof legacy === "object" ? legacy : {};
-    await dbSet(dataPath, {
+    await guardedWrite(dbRef(dataPath), fingerprint(null), {
       ...migrated,
       ping: true,
       _meta: {
@@ -1480,7 +1387,7 @@ async function openPortfolioSession(rawKey) {
   }
 
   await dbUpdate(`keyMap/${dataKey}`, {
-    ownerUid: current?._meta?.ownerUid || uid,
+    ...(!current ? {ownerUid: uid} : {}),
     maskedSyncKey: maskSyncKey(syncKey),
     lastLoginAt: now,
     [`members/${uid}`]: true,
@@ -2265,7 +2172,7 @@ function OverviewCard({ title, subtitle, items, prices, liveUsdKrw, color, onCli
           dayChgKRW += inKRW * h.quantity;
         });
         if(Math.abs(dayChgKRW)<1) return null;
-        const dayPct=totalVal>0?(dayChgKRW/totalVal)*100:0;
+        const dayPct = dailyReturn(totalVal, dayChgKRW);
         const up=dayChgKRW>=0;
         return(
           <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",background:"rgba(0,0,0,0.18)",borderRadius:"7px",padding:"5px 10px",marginBottom:"8px"}}>
@@ -2358,7 +2265,7 @@ function MarketCommandCenter({
   const rows = rowsBase.map(h => {
     const p = findPrice(h);
     const cur = h.market === "CRYPTO"
-      ? (p?.currency || "USD")
+      ? "KRW"
       : h.cur || p?.currency || (h.market === "US" ? "USD" : "KRW");
     const quantity = Number(h.quantity) || 0;
     const price = Number(p?.price ?? h.price ?? h.avgPrice ?? 0);
@@ -2403,7 +2310,7 @@ function MarketCommandCenter({
   const totalPnl = totalValue - totalCost;
   const totalRet = totalCost > 0 ? (totalPnl / totalCost) * 100 : 0;
   const dayPnl = rows.reduce((s, r) => s + r.dayPnlKRW, 0);
-  const dayPct = totalValue > 0 ? (dayPnl / totalValue) * 100 : 0;
+  const dayPct = dailyReturn(totalValue, dayPnl);
   const liveCount = rows.filter(r => r.hasLive).length;
   const enrichedRows = rows.map(r => ({ ...r, weightPct: totalValue > 0 ? (r.valueKRW / totalValue) * 100 : 0 }));
   const upCount = enrichedRows.filter(r => r.dayPnlPct > 0).length;
@@ -3137,7 +3044,7 @@ function OverviewPanel({ portfolio, portfolio2, holdings, holdings2, prices: raw
                 dayKRW += inKRW * h.quantity;
               });
               if(Math.abs(dayKRW)<1) return null;
-              const dayPct=totalVal>0?(dayKRW/totalVal)*100:0;
+              const dayPct = dailyReturn(totalVal, dayKRW);
               const up=dayKRW>=0;
               return(
                 <div style={{display:"flex",alignItems:"center",gap:"8px",marginTop:"6px",padding:"5px 10px",background:"rgba(0,0,0,0.2)",borderRadius:"8px",flexWrap:"wrap"}}>
@@ -3303,7 +3210,7 @@ function AccountDetail({ title, items, prices, snapshots, onClose, isMobile, liv
   const fmtP = (n) => (n >= 0 ? "+" : "") + Number(n).toFixed(2) + "%";
 
   const portfolio = items.map(h => {
-    const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || null;
+    const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices.GOLD : null);
     const cur = h.market === "US" ? "USD"
       : h.market === "ETF" && !h.ticker.includes(".KS") && !h.ticker.includes(".KQ") && !/^[0-9]/.test(h.ticker) ? "USD"
       : "KRW"; // 한국 ETF (숫자 티커) → KRW
@@ -3889,10 +3796,11 @@ export default function App() {
     );
   }
   if (!session) return <SecureLoginScreen onLogin={setSession} initialError={bootError} />;
-  return <PortfolioApp syncKey={session.syncKey} dataKey={session.dataKey} dataPath={session.dataPath} authUid={session.uid} onLogout={logout} />;
+  return <PortfolioApp key={session.dataPath || session.dataKey} syncKey={session.syncKey} dataKey={session.dataKey} dataPath={session.dataPath} authUid={session.uid} onLogout={logout} />;
 }
 
 function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
+  const prefix = accountPrefix(dataPath || `users/${dataKey || syncKey}`);
   const userPath = dataPath || `users/${dataKey || syncKey}`;
   const [tab, setTab]             = useState("overview");
   const [holdings, setHoldings]   = useState([]);
@@ -3901,8 +3809,8 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const [snapshots, setSnapshots] = useState([]);
   const [prices, setPrices] = useState(() => {
     try {
-      const c   = localStorage.getItem("pm_prices_cache");
-      const age = parseInt(localStorage.getItem("pm_prices_age") || "0");
+      const c   = localStorage.getItem(prefix + "pm_prices_cache");
+      const age = parseInt(localStorage.getItem(prefix + "pm_prices_age") || "0");
       if (!c) return {};
       const parsed = JSON.parse(c);
       const isNewDay = new Date(age).toDateString() !== new Date().toDateString();
@@ -3929,7 +3837,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     } catch { return {}; }
   });
   const [priceAge, setPriceAge] = useState(() => {
-    try { return parseInt(localStorage.getItem("pm_prices_age")||"0"); } catch { return 0; }
+    try { return parseInt(localStorage.getItem(prefix + "pm_prices_age")||"0"); } catch { return 0; }
   });
   const [loading, setLoading]     = useState(false);
   const [toasts, setToasts]       = useState([]);
@@ -3995,12 +3903,12 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [acctToggleOpen, setAcctToggleOpen] = useState(false);
   const [hiddenAccounts, setHiddenAccounts] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("pm_hidden_accounts")||"[]"); } catch { return []; }
+    try { return JSON.parse(localStorage.getItem(prefix + "pm_hidden_accounts")||"[]"); } catch { return []; }
   });
   const toggleAccount = (key) => {
     setHiddenAccounts(p => {
       const next = p.includes(key) ? p.filter(k=>k!==key) : [...p,key];
-      try { localStorage.setItem("pm_hidden_accounts", JSON.stringify(next)); } catch {}
+      try { localStorage.setItem(prefix + "pm_hidden_accounts", JSON.stringify(next)); } catch {}
       return next;
     });
   };
@@ -4009,10 +3917,10 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const [preTaxItems, setPreTaxItems] = useState({}); // {ticker: sellQty}
   const [preTaxOpen, setPreTaxOpen] = useState(false);
   const [taxOverrides, setTaxOverrides] = useState(()=>{
-    try { const s=localStorage.getItem("pm_tax_overrides"); return s?JSON.parse(s):{}; } catch { return {}; }
+    try { const s=localStorage.getItem(prefix + "pm_tax_overrides"); return s?JSON.parse(s):{}; } catch { return {}; }
   }); // {tradeId: {avgPrice, memo}} - localStorage 영구 저장
   const [taxFinalOverrides, setTaxFinalOverrides] = useState(()=>{
-    try { const s=localStorage.getItem("pm_tax_final_overrides"); return s?JSON.parse(s):{}; } catch { return {}; }
+    try { const s=localStorage.getItem(prefix + "pm_tax_final_overrides"); return s?JSON.parse(s):{}; } catch { return {}; }
   });
   const [taxEditId, setTaxEditId] = useState(null);
   const [taxEditForm, setTaxEditForm] = useState({avgPrice:'', memo:''});
@@ -4022,7 +3930,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const [tradePage, setTradePage] = useState(1);
   const [tradeAuditOpen, setTradeAuditOpen] = useState(false);
   const [tradeAuditSelectedIds, setTradeAuditSelectedIds] = useState([]);
-  const [tradeCleanupBackup, setTradeCleanupBackup] = useState(loadTradeCleanupBackup);
+  const [tradeCleanupBackup, setTradeCleanupBackup] = useState(() => loadTradeCleanupBackup(prefix));
   const TRADE_PAGE_SIZE = 10;
   const [sparklineData, setSparklineData] = useState({});
   const [intradayData, setIntradayData] = useState({}); // {ticker: [{time, price}...]} 당일 장중
@@ -4045,8 +3953,8 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const [watchlist, setWatchlist] = useState([]);
   const [selectedAccount, setSelectedAccount] = useState(null);
   const [showContrib, setShowContrib] = useState(false);
-  const [contribLimits, setContribLimits] = useState(loadInitialContribLimits);
-  const [contribAmounts, setContribAmounts] = useState(loadInitialContribAmounts);
+  const [contribLimits, setContribLimits] = useState({});
+  const [contribAmounts, setContribAmounts] = useState({});
   const isaContribLimit = contribLimits.ISA ?? CONTRIBUTION_DEFAULT_LIMITS.ISA;
   const isaContribAmount = contribAmounts.ISA ?? 0;
   const [wForm, setWForm] = useState({ ticker:"", name:"", market:"KR", targetBuy:"", targetSell:"", memo:"" });
@@ -4057,7 +3965,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const [divEditTicker, setDivEditTicker] = useState(null);
   const [divInfoForm, setDivInfoForm]     = useState({ perShare:"", months:[], currency:"KRW", taxRate:"" });
   const [divTaxRates, setDivTaxRates] = useState(() => {
-    try { return { ...DEFAULT_DIV_TAX_RATES, ...(JSON.parse(localStorage.getItem("pm_div_tax_rates") || "{}")) }; } catch { return DEFAULT_DIV_TAX_RATES; }
+    try { return { ...DEFAULT_DIV_TAX_RATES, ...(JSON.parse(localStorage.getItem(prefix + "pm_div_tax_rates") || "{}")) }; } catch { return DEFAULT_DIV_TAX_RATES; }
   });
   const [divEstimateDraft, setDivEstimateDraft] = useState(null);
   const [editingDivRecordId, setEditingDivRecordId] = useState(null);
@@ -4068,7 +3976,9 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const [editForm2, setEditForm2]   = useState({});
   const [hForm2, setHForm2] = useState({ ticker:"", name:"", market:"KR", quantity:"", avgPrice:"", taxAccount:"연금저축1(신한금융투자)", broker:"" });
   const isMobile = useIsMobile();
-  const saving = useRef({});
+  const sync = useRef({});
+  const [syncError, setSyncError] = useState("");
+  const [savingCount, setSavingCount] = useState(0);
   const fbLoadedRef = useRef({});
   const tradesLoadedFromFB = useRef(false); // Firebase에서 trades를 한 번이라도 수신했는지
   const previousHoldingListsRef = useRef(null);
@@ -4090,119 +4000,39 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   };
 
   useEffect(() => {
-    const unsubs = [];
-    const attach = (path, setter, key) => {
-      const u = dbOn(`${userPath}/${path}`, val => {
-        if (saving.current[key]) return;
+    const fields = [
+      ["holdings","h",setHoldings], ["holdings2","h2",setHoldings2],
+      ["holdings4","h4",setHoldings4], ["closedHoldings","ch",setClosedHoldings],
+      ["watchlist","wl",setWatchlist], ["alerts","a",setAlerts],
+      ["divRecords","dr",setDivRecords], ["trades","t",setTrades],
+      ["divInfo","di",setDivInfo,v => v || {}],
+      ["contribLimits","cl",setContribLimits,normalizeContribObject],
+      ["contribAmounts","ca",setContribAmounts,normalizeContribObject],
+      ["snapshots","s",setSnapshots,normalizeSnapshotsValue],
+    ];
+    const states = sync.current = {};
+    const unsubs = fields.map(([path,key,setter,decode = firebaseList]) => {
+      const ref = dbRef(`${userPath}/${path}`);
+      const state = states[key] = {ref, setter, decode};
+      const receive = snap => {
+        if (states !== sync.current) return;
+        const raw = snap.val();
+        if (state.pending || state.failed) return;
+        state.baseline = fingerprint(raw);
+        const data = decode(raw);
+        state.local = fingerprint(data);
+        setter(data);
         fbLoadedRef.current[key] = true;
-        if (val) {
-          setter(key === "s" ? normalizeSnapshotsValue(val) : firebaseList(val));
-        } else {
-          // Firebase 데이터 없음 → localStorage 백업에서 복구 시도
-          try {
-            const bk = localStorage.getItem("pm_bk_" + key);
-            if (bk) {
-              const { data, ts } = JSON.parse(bk);
-              const ageMin = (Date.now() - ts) / 60000;
-              if (data && ageMin < 43200) { // 30일 이내 백업만 사용
-                console.warn(`[복구] ${key} Firebase 없음 → 로컬 백업 사용 (${Math.round(ageMin)}분 전)`);
-                setter(Array.isArray(data) ? data : Object.values(data));
-              }
-            }
-          } catch {}
-        }
-        setLoaded(true);
+        if (key === "t") tradesLoadedFromFB.current = true;
+        if (fields.every(([,k]) => states[k]?.baseline !== undefined)) setLoaded(true);
+      };
+      ref.on("value", receive, () => {
+        state.failed = true;
+        setSyncError(path + " 불러오기 실패. 연결과 권한을 확인해 주세요.");
       });
-      unsubs.push(u);
-    };
-    attach("holdings",  setHoldings,  "h");
-    {
-      const u = dbOn(`${userPath}/trades`, val => {
-        if (saving.current["t"]) return;
-        tradesLoadedFromFB.current = true;
-        fbLoadedRef.current["t"] = true;
-        if (val) {
-          setTrades(firebaseList(val));
-        } else {
-          // Firebase 데이터 없음 → localStorage 백업 복구
-          try {
-            const bk = localStorage.getItem("pm_bk_t");
-            if (bk) {
-              const { data, ts } = JSON.parse(bk);
-              const ageMin = (Date.now() - ts) / 60000;
-              if (data && data.length > 0 && ageMin < 43200) {
-                console.warn(`[복구] trades Firebase 없음 → 로컬 백업 사용 (${Math.round(ageMin)}분 전, ${data.length}건)`);
-                setTrades(data);
-              }
-            }
-          } catch {}
-        }
-        setLoaded(true);
-      });
-      unsubs.push(u);
-    }
-    attach("alerts",    setAlerts,    "a");
-    attach("snapshots", setSnapshots, "s");
-    attach("holdings2",  setHoldings2, "h2");
-    attach("holdings4",  setHoldings4, "h4");
-    attach("closedHoldings", setClosedHoldings, "ch");
-    attach("watchlist",    setWatchlist,   "wl");
-    // divInfo는 객체 형태로 저장 - 별도 처리
-    const uDi = dbOn(`${userPath}/divInfo`, val => {
-      if (saving.current["di"]) return;
-      fbLoadedRef.current["di"] = true;
-      if (val && typeof val === "object" && !Array.isArray(val) && Object.keys(val).length > 0) {
-        setDivInfo(val);
-      } else {
-        // Firebase 없음 → localStorage 백업 복구 시도
-        try {
-          const bk = localStorage.getItem("pm_bk_di");
-          if (bk) {
-            const { data, ts } = JSON.parse(bk);
-            const ageMin = (Date.now()-ts)/60000;
-            if (data && Object.keys(data).length > 0 && ageMin < 43200) {
-              console.warn("[복구] divInfo 로컬 백업 사용 (" + Math.round(ageMin) + "분 전)");
-              setDivInfo(data);
-            }
-          }
-        } catch {}
-      }
-      setLoaded(true);
+      return () => ref.off("value",receive);
     });
-    unsubs.push(uDi);
-    // contribLimits / contribAmounts - 객체 형태
-    const uCl = dbOn(`${userPath}/contribLimits`, val => {
-      if (saving.current["cl"]) return;
-      fbLoadedRef.current["cl"] = true;
-      setContribLimits(prev => mergeContribState(val, prev, "cl", "limit"));
-      setLoaded(true);
-    });
-    unsubs.push(uCl);
-    const uCa = dbOn(`${userPath}/contribAmounts`, val => {
-      if (saving.current["ca"]) return;
-      fbLoadedRef.current["ca"] = true;
-      setContribAmounts(prev => mergeContribState(val, prev, "ca", "amount"));
-      setLoaded(true);
-    });
-    unsubs.push(uCa);
-    attach("divRecords",   setDivRecords,  "dr");
-    setTimeout(() => setLoaded(true), 2000);
-    // 로컬 백업 현황 로깅
-    try {
-      const keys = ["h","h2","h4","ch","t","dr","di","wl","a","cl","ca"];
-      const bkSummary = keys.map(k => {
-        const bk = localStorage.getItem("pm_bk_" + k);
-        if (!bk) return null;
-        try {
-          const { data, ts } = JSON.parse(bk);
-          const cnt = Array.isArray(data) ? data.length : Object.keys(data).length;
-          const ageMin = Math.round((Date.now()-ts)/60000);
-          return `${k}:${cnt}건(${ageMin}분전)`;
-        } catch { return null; }
-      }).filter(Boolean).join(", ");
-      if (bkSummary) console.info("[로컬백업 현황]", bkSummary);
-    } catch {}
-    return () => unsubs.forEach(u => typeof u === "function" && u());
+    return () => { sync.current = {}; unsubs.forEach(fn => fn()); };
   }, [userPath]);
 
   useEffect(() => {
@@ -4243,8 +4073,8 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   // 앱 시작 시 캐시된 시세 즉시 표시 (Firebase 로딩 전에도)
   useEffect(() => {
     try {
-      const cached = localStorage.getItem("pm_prices_cache");
-      const age    = parseInt(localStorage.getItem("pm_prices_age") || "0");
+      const cached = localStorage.getItem(prefix + "pm_prices_cache");
+      const age    = parseInt(localStorage.getItem(prefix + "pm_prices_age") || "0");
       if (cached) {
         const parsed = JSON.parse(cached);
         const ageMs  = Date.now() - age;
@@ -4342,12 +4172,35 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   };
   const saveData = useCallback((path, data, key) => {
     if (!loaded) return;
-    if (!fbLoadedRef.current[key]) return; // Firebase에서 한 번도 안 읽어온 키는 저장 안 함
-    saving.current[key] = true;
+    const state = sync.current[key];
+    if (!state || state.baseline === undefined || state.failed) return;
     const safe = sanitizeForFirebase(data);
-    dbSet(`${userPath}/${path}`, safe)
-      .catch(err => console.error(`[Firebase save fail: ${path}]`, err))
-      .finally(() => setTimeout(() => { saving.current[key] = false; }, 500));
+    const local = fingerprint(safe);
+    if (local === state.local) return;
+    state.local = local;
+    state.next = Object.keys(safe).length ? safe : null;
+    if (state.pending) return;
+    state.pending = true;
+    setSavingCount(n=>n+1);
+    (async () => {
+      try {
+        while (state.next !== undefined && sync.current[key] === state) {
+          const next = state.next;
+          delete state.next;
+          const saved = await guardedWrite(state.ref, state.baseline, next);
+          state.baseline = fingerprint(saved);
+          if (state.next === undefined) {
+            const latest = (await state.ref.once("value")).val();
+            if (state.next === undefined && state.baseline !== fingerprint(latest)) {
+              throw new Error("conflict");
+            }
+          }
+        }
+      } catch (error) {
+        state.failed = true;
+        if (sync.current[key] === state) setSyncError(path + " 저장 실패 또는 다른 기기와 충돌. 이 항목의 저장을 중지했습니다. 현재 자료를 내보낸 후 새로고침하세요.");
+      } finally { state.pending = false; setSavingCount(n=>n-1); }
+    })();
   }, [userPath, loaded]);
 
   useEffect(() => { if (loaded) saveData("holdings",  holdings.length  ? holdings  : [], "h");  }, [holdings,  loaded]);
@@ -4355,49 +4208,43 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   useEffect(() => { if (loaded) saveData("holdings4", holdings4.length ? holdings4 : [], "h4"); }, [holdings4, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    try { localStorage.setItem("pm_bk_ch", JSON.stringify({ data:closedHoldings, ts:Date.now() })); } catch {}
     saveData("closedHoldings", closedHoldings.length ? closedHoldings : [], "ch");
   }, [closedHoldings, loaded, saveData]);
   useEffect(() => { if (loaded) saveData("watchlist",   watchlist.length   ? watchlist   : [],  "wl"); }, [watchlist,  loaded]);
   useEffect(() => {
     if(!loaded||!fbLoadedRef.current["di"]) return;
-    if(Object.keys(divInfo).length===0) return; // 빈 객체 저장 금지
-    try{localStorage.setItem("pm_bk_di",JSON.stringify({data:divInfo,ts:Date.now()}));}catch{}
     saveData("divInfo", divInfo, "di");
   }, [divInfo, loaded]);
   useEffect(() => {
     const safe = normalizeContribObject(contribLimits);
-    persistContribLocal("pm_contrib_limits", "cl", safe);
     if (loaded) saveData("contribLimits", safe, "cl");
   }, [contribLimits, loaded, saveData]);
   useEffect(() => {
     const safe = normalizeContribObject(contribAmounts);
-    persistContribLocal("pm_contrib_amounts", "ca", safe);
     if (loaded) saveData("contribAmounts", safe, "ca");
   }, [contribAmounts, loaded, saveData]);
-  useEffect(() => { try { localStorage.setItem("pm_div_tax_rates", JSON.stringify(divTaxRates)); } catch {} }, [divTaxRates]);
+  useEffect(() => { try { localStorage.setItem(prefix + "pm_div_tax_rates", JSON.stringify(divTaxRates)); } catch {} }, [divTaxRates]);
   useEffect(() => {
     if(!loaded||!fbLoadedRef.current["dr"]) return;
-    try{localStorage.setItem("pm_bk_dr",JSON.stringify({data:divRecords,ts:Date.now()}));}catch{}
     saveData("divRecords", divRecords, "dr");
   }, [divRecords, loaded]);
   useEffect(() => {
     if (!loaded) return;
     if (!tradesLoadedFromFB.current) return; // Firebase에서 아직 안 읽어옴 → 저장 금지
-    if (trades.length === 0) return; // 빈 배열은 절대 저장 안함 (실수 삭제 방지)
     saveData("trades", trades, "t");
   }, [trades, loaded]);
   useEffect(() => { if (loaded) saveData("alerts",   alerts.length   ? alerts   : [], "a"); }, [alerts,   loaded]);
 
   // ──────────── 자동 일일 백업 (localStorage, 7일 회전) ────────────
-  const [lastAutoBackupTs, setLastAutoBackupTs] = useState(() => parseInt(storageGet("pm_autobackup_last_ts", "0") || "0"));
+  const [lastAutoBackupTs, setLastAutoBackupTs] = useState(() => parseInt(storageGet(prefix + "pm_autobackup_last_ts", "0") || "0"));
   useEffect(() => {
     if (!loaded) return;
+    if (!depositLedger.ready || depositLedger.error) return;
     const now = Date.now();
-    const lastTs = parseInt(storageGet("pm_autobackup_last_ts", "0") || "0");
+    const lastTs = parseInt(storageGet(prefix + "pm_autobackup_last_ts", "0") || "0");
     if (now - lastTs < 24 * 60 * 60 * 1000) return; // 24시간 이내면 스킵
     // 빈 데이터로 덮어씌우는 사고 방지
-    if (holdings.length === 0 && holdings2.length === 0 && holdings4.length === 0 && closedHoldings.length === 0 && trades.length === 0) return;
+    if (![holdings, holdings2, holdings4, closedHoldings, trades, depositLedger.records, divRecords, alerts, watchlist].some(list=>list.length) && ![divInfo,contribLimits,contribAmounts].some(obj=>Object.keys(obj).length)) return;
     try {
       const dateKey = today(appTimeZone);
       const backup = {
@@ -4405,22 +4252,22 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
         data: {
           holdings, holdings2, holdings4, closedHoldings, trades,
           divInfo, divRecords, alerts, watchlist,
-          contribLimits, contribAmounts,
+          contribLimits, contribAmounts, deposits: depositLedger.records,
         },
       };
-      localStorage.setItem(`pm_autobackup_${dateKey}`, JSON.stringify(backup));
-      localStorage.setItem("pm_autobackup_last_ts", String(now));
+      localStorage.setItem(`${prefix}pm_autobackup_${dateKey}`, JSON.stringify(backup));
+      localStorage.setItem(prefix + "pm_autobackup_last_ts", String(now));
       setLastAutoBackupTs(now);
       // 회전: 7일 이상 백업 삭제
-      const allKeys = storageKeys().filter(k => k.startsWith("pm_autobackup_") && k !== "pm_autobackup_last_ts");
+      const allKeys = storageKeys().filter(k => k.startsWith(prefix + "pm_autobackup_") && k !== prefix + "pm_autobackup_last_ts");
       if (allKeys.length > 7) {
         allKeys.sort(); // 날짜순
         allKeys.slice(0, allKeys.length - 7).forEach(k => localStorage.removeItem(k));
       }
     } catch (e) {
-      console.warn("자동 백업 실패:", e);
+      window.alert("기기 자동 백업 실패. 저장 공간을 확인하세요.");
     }
-  }, [loaded, holdings, holdings2, holdings4, closedHoldings, trades, divInfo, divRecords, alerts, watchlist, contribLimits, contribAmounts, appTimeZone]);
+  }, [loaded, holdings, holdings2, holdings4, closedHoldings, trades, divInfo, divRecords, alerts, watchlist, contribLimits, contribAmounts, appTimeZone, depositLedger.ready, depositLedger.error, depositLedger.records]);
 
   const toast = useCallback((msg, type="info") => {
     const id = Date.now() + Math.random();
@@ -4525,7 +4372,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
 
   const restoreFromAutoBackup = (dateKey) => {
     try {
-      const raw = localStorage.getItem(`pm_autobackup_${dateKey}`);
+      const raw = localStorage.getItem(`${prefix}pm_autobackup_${dateKey}`);
       if (!raw) { toast("해당 자동 백업이 없습니다", "error"); return; }
       restoreFromBackup(JSON.parse(raw));
     } catch (e) {
@@ -4535,7 +4382,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
 
   const downloadAutoBackup = (dateKey) => {
     try {
-      const raw = localStorage.getItem(`pm_autobackup_${dateKey}`);
+      const raw = localStorage.getItem(`${prefix}pm_autobackup_${dateKey}`);
       if (!raw) { toast("해당 자동 백업이 없습니다", "error"); return; }
       const blob = new Blob([raw], { type: "application/json" });
       const url = URL.createObjectURL(blob);
@@ -5056,8 +4903,8 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
             postMarketChangePercent: v.postMarketChangePercent ?? null,
           };
         });
-        localStorage.setItem("pm_prices_cache", JSON.stringify(cacheOnly));
-        localStorage.setItem("pm_prices_age", String(Date.now()));
+        localStorage.setItem(prefix + "pm_prices_cache", JSON.stringify(cacheOnly));
+        localStorage.setItem(prefix + "pm_prices_age", String(Date.now()));
       } catch {}
       return merged;
     });
@@ -5151,9 +4998,9 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const toKRWLive = (v, cur) => cur === "KRW" ? v : v * liveUsdKrw;
   // ISA 포함 전체 포트폴리오 (전체현황용)
   const portfolioAll = holdings.map(h => {
-    const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || null;
+    const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices.GOLD : null);
     const cur = h.market === "US" ? "USD"
-      : h.market === "ETF" ? (p?.currency || (h.ticker.includes(".KS")||h.ticker.includes(".KQ") ? "KRW" : "USD"))
+      : h.market === "ETF" ? (isUsdHolding(h) ? "USD" : "KRW")
       : "KRW";
     const price = p?.price ?? h.avgPrice;
     const value = price * h.quantity;
@@ -5167,9 +5014,9 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     return { ...h, value, cost, cur, price, hasLive:!!p, pnlPct, pnlAmt:pnl, chgAmt, chgPct, regChgAmt, regChgPct };
   });
   const portfolio = holdingsP1.map(h => {
-    const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || null;
+    const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices.GOLD : null);
     const cur = h.market === "US" ? "USD"
-      : h.market === "ETF" ? (p?.currency || (h.ticker.includes(".KS")||h.ticker.includes(".KQ") ? "KRW" : "USD"))
+      : h.market === "ETF" ? (isUsdHolding(h) ? "USD" : "KRW")
       : "KRW"; // KR, ISA, CRYPTO, GOLD, GOLD 모두 원화
     const price = p?.price ?? h.avgPrice;
     const value = price * h.quantity;
@@ -5201,7 +5048,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const portfolio2 = holdings2.map(h => {
     const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices["GOLD"] : null);
     const cur = h.market === "US" ? "USD"
-      : h.market === "ETF" ? (p?.currency || (h.ticker.includes(".KS")||h.ticker.includes(".KQ") ? "KRW" : "USD"))
+      : h.market === "ETF" ? (isUsdHolding(h) ? "USD" : "KRW")
       : "KRW";
     const price = p?.price ?? h.avgPrice;
     const value = price * h.quantity;
@@ -5303,6 +5150,10 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   useEffect(() => {
     const hasPortfolioValue = Object.values(portfolioSnapshotMetrics).some(m => m.totalValue > 0);
     if (!loaded || (!hasPortfolioValue && !(fxSnapshotMetrics.all.totalValue>0))) return;
+    if (!depositLedger.connected || syncError || savingCount || performanceHoldings.some(h => {
+      const q = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" && prices.GOLD);
+      return !(Number(q?.price)>0) || (q.currency && q.currency !== (isUsdHolding(h) ? "USD" : "KRW"));
+    })) return;
     const now2 = Date.now();
     const lastSnap = snapshotsRef.current.length
       ? snapshotsRef.current.reduce((mx,s)=>(s.id||0)>mx?(s.id||0):mx, 0) : 0;
@@ -5322,7 +5173,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     setSnapshots(newSnaps);
     dbPush(`${userPath}/snapshots`, snap)
       .catch(err => console.error("[Firebase snapshot append fail]", err));
-  }, [fxSnapshotSignature, performanceFx, priceAge, loaded, compactSnapshotsForCalendar, userPath, totalVal, totalCost, totalPnL, totalRet, total2Val, total2Cost, total2PnL, total2Ret, total3Val, total3Cost, total3PnL, total3Ret]); // priceAge가 바뀔때마다(=가격갱신마다) 체크
+  }, [depositLedger.connected, syncError, savingCount, prices, performanceHoldings, fxSnapshotSignature, performanceFx, priceAge, loaded, compactSnapshotsForCalendar, userPath, totalVal, totalCost, totalPnL, totalRet, total2Val, total2Cost, total2PnL, total2Ret, total3Val, total3Cost, total3PnL, total3Ret]); // priceAge가 바뀔때마다(=가격갱신마다) 체크
 
   useEffect(() => {
     if (!loaded || (!holdings.length && !holdings2.length && !holdings4.length && !watchlist.length)) return;
@@ -5578,11 +5429,11 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const isTradeUSCandidate = (trade) => {
     const ticker = tickerKey(trade?.ticker);
     const market = trade?.market || trade?.marketType;
-    if (market) return market === "US" || (market === "ETF" && !/^\d/.test(ticker));
+    if (market) return isUsdHolding({market,ticker});
     const h = findHoldingForTrade(trade, trade?.portfolio);
-    if (h) return h.market === "US" || (h.market === "ETF" && !/^\d/.test(ticker));
+    if (h) return isUsdHolding(h);
     const archived = findClosedHoldingForTrade(trade, { requireDeletedAfterTrade:false });
-    if (archived) return archived.market === "US" || (archived.market === "ETF" && !/^\d/.test(ticker));
+    if (archived) return isUsdHolding(archived);
     if (trade?.cur === "USD" || trade?.currency === "USD") return true;
     return isUsTickerLike(ticker);
   };
@@ -5718,14 +5569,14 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
       });
       if (missingQty > 1e-8) {
         const archived = findClosedHoldingForTrade(sellTrade, { requireDeletedAfterTrade:true }) || findClosedHoldingForTrade(sellTrade);
-        const fallbackPrice = positiveNum(sellTrade?.avgPriceAtSell, positiveNum(sellTrade?.basisPrice, positiveNum(sellTrade?.avgPriceSnapshot, positiveNum(archived?.avgPrice, 0))));
+        const fallbackPrice = needsLedger(sellTrade, []) ? 0 : positiveNum(sellTrade?.avgPriceAtSell, positiveNum(sellTrade?.basisPrice, positiveNum(sellTrade?.avgPriceSnapshot, positiveNum(archived?.avgPrice, 0))));
         const h = findHoldingForTrade(sellTrade, sellTrade?.portfolio);
         const fallbackFx = taxFx(override?.basisFxRate || sellTrade?.basisFxRate || sellTrade?.buyFxRate || archived?.fxRate || archived?.avgFxRate || h?.fxRate || h?.avgFxRate);
         if (fallbackPrice > 0) {
           addBasis(fallbackPrice, fallbackFx, missingQty, 0, 0, archived?.avgPrice > 0 ? "closed-holding" : "sell-snapshot", archived?.holdingId || null);
           missingQty = 0;
         } else {
-          if (h?.avgPrice > 0) {
+          if (!needsLedger(sellTrade, []) && h?.avgPrice > 0) {
             addBasis(Number(h.avgPrice), fallbackFx, missingQty, 0, 0, "holding-fallback", h.id || null);
             missingQty = 0;
           }
@@ -5760,7 +5611,8 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   };
   const calculateUSRealizedTax = (sellTrade, sourceTrades = trades, override = null) => {
     const hasManualOverride = positiveNum(override?.avgPrice, 0) > 0 || positiveNum(override?.basisFxRate, 0) > 0 || positiveNum(override?.sellFxRate, 0) > 0;
-    if (!hasManualOverride && sellTrade?.taxAcquisitionKRW != null && sellTrade?.taxSaleKRW != null) {
+    const lots = buildRemainingUSLotsBefore(sellTrade, sourceTrades);
+    if (!needsLedger(sellTrade, lots) && !hasManualOverride && sellTrade?.taxAcquisitionKRW != null && sellTrade?.taxSaleKRW != null) {
       const sellFxRate = getTradeFxRate(sellTrade, "sell");
       const acquisitionKRW = num(sellTrade.taxAcquisitionKRW, 0);
       const saleKRW = num(sellTrade.taxSaleKRW, positiveNum(sellTrade?.price, 0) * positiveNum(sellTrade?.quantity, 0) * sellFxRate);
@@ -5782,7 +5634,6 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
         taxBasisSource: sellTrade.taxBasisSource || "sell-snapshot",
       };
     }
-    const lots = buildRemainingUSLotsBefore(sellTrade, sourceTrades);
     const { consumed, missingQty } = consumeUSLots(lots, sellTrade.quantity);
     return aggregateUSRealized(sellTrade, consumed, missingQty, override);
   };
@@ -6209,7 +6060,7 @@ ${analystSummary}
     if (!ok) return;
 
     const backup = { version:1, createdAt:Date.now(), records };
-    try { localStorage.setItem(TRADE_CLEANUP_BACKUP_KEY, JSON.stringify(backup)); } catch {}
+    try { localStorage.setItem(prefix + TRADE_CLEANUP_BACKUP_KEY, JSON.stringify(backup)); } catch {}
     setTradeCleanupBackup(backup);
     setTrades(prev => prev.filter(record => !selected.has(String(record.id))));
     setTradeAuditSelectedIds([]);
@@ -6223,7 +6074,7 @@ ${analystSummary}
     if (!records.length) return;
     if (!window.confirm(`직전에 정리한 매매 기록 ${records.length}건을 복구할까요?`)) return;
     setTrades(prev => mergeRestoredTrades(prev, records));
-    try { localStorage.removeItem(TRADE_CLEANUP_BACKUP_KEY); } catch {}
+    try { localStorage.removeItem(prefix + TRADE_CLEANUP_BACKUP_KEY); } catch {}
     setTradeCleanupBackup(null);
     toast(`✓ 매매 기록 ${records.length}건 복구 완료`, "success");
   };
@@ -6387,10 +6238,10 @@ ${analystSummary}
           </div>
           <button onClick={()=>editingId===h.id?setEditingId(null):startEdit(h)} style={{background:"none",border:"1px solid rgba(99,102,241,0.4)",color:"#a5b4fc",cursor:"pointer",fontSize:"11px",padding:"2px 8px",borderRadius:"6px",fontWeight:700}}>수정</button>
           <button onClick={()=>runAiAnalysis(h)} style={{background:"rgba(99,102,241,0.15)",border:"1px solid rgba(99,102,241,0.4)",color:"#c7d2fe",cursor:"pointer",fontSize:"11px",padding:"2px 7px",borderRadius:"6px",fontWeight:700}}>🤖</button>
-          <button onClick={()=>setHoldings(p=>p.filter(x=>x.id!==h.id))} style={{background:"none",border:"none",color:"#475569",cursor:"pointer",fontSize:"16px"}}>✕</button>
+          <button onClick={()=>window.confirm(h.ticker+" 보유종목을 삭제할까요?") && setHoldings(p=>p.filter(x=>x.id!==h.id))} style={{background:"none",border:"none",color:"#475569",cursor:"pointer",fontSize:"16px"}}>✕</button>
         </div>
       </div>
-      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:compact?"3px":"6px"}}>
+      {hide ? <div>●●●●●</div> : <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:compact?"3px":"6px"}}>
         <div style={{background:"rgba(0,0,0,0.2)",borderRadius:"6px",padding:"6px 8px"}}>
                 <div style={{fontSize:"10px",color:"#64748b",marginBottom:"2px"}}>
                   {h.marketState==="PRE"?"종가":"현재가"}
@@ -6430,7 +6281,7 @@ ${analystSummary}
         <div style={{background:"rgba(0,0,0,0.2)",borderRadius:"6px",padding:"6px 8px"}}><div style={{fontSize:"10px",color:"#64748b",marginBottom:"2px"}}>손익률</div><div style={{fontSize:"13px",fontWeight:700,color:h.pnlPct>=0?"#34d399":"#f87171"}}>{fmtPct(h.pnlPct)}</div></div>
         <div style={{background:"rgba(0,0,0,0.2)",borderRadius:"6px",padding:"6px 8px"}}><div style={{fontSize:"10px",color:"#64748b",marginBottom:"2px"}}>수량</div><div style={{fontSize:"13px",fontWeight:700}}>{h.quantity.toLocaleString()}</div></div>
         <div style={{background:"rgba(0,0,0,0.2)",borderRadius:"6px",padding:"6px 8px",gridColumn:"2/-1"}}><div style={{fontSize:"10px",color:"#64748b",marginBottom:"2px"}}>평가금액</div><div style={{fontSize:"13px",fontWeight:700}}>{currMode==="KRW"?fmtKRW(toKRWLive(h.value,h.cur)):fmtPrice(h.value,h.cur)}</div></div>
-      </div>
+      </div>}
       {editingId===h.id&&(
         <div style={{background:"rgba(99,102,241,0.08)",border:"1px solid rgba(99,102,241,0.3)",borderRadius:"10px",padding:"12px",marginTop:"10px"}}>
           <div style={{fontSize:"13px",color:"#a5b4fc",fontWeight:700,marginBottom:"10px"}}>✏️ {h.ticker} 수정</div>
@@ -6730,6 +6581,7 @@ ${analystSummary}
     }
   };
 
+  if (!loaded) return <div role="status" style={{padding:24,color:"#f1f5f9"}}>{syncError || "계좌 자료를 불러오는 중입니다…"}</div>;
   return (
     <div style={{
       background: bgImage
@@ -7127,8 +6979,8 @@ ${analystSummary}
               return `${Math.floor(h/24)}일 전`;
             };
             const autoBackupKeys = storageKeys()
-              .filter(k => k.startsWith("pm_autobackup_") && k !== "pm_autobackup_last_ts")
-              .map(k => k.replace("pm_autobackup_", ""))
+              .filter(k => k.startsWith(prefix + "pm_autobackup_") && k !== prefix + "pm_autobackup_last_ts")
+              .map(k => k.replace(prefix + "pm_autobackup_", ""))
               .sort().reverse(); // 최신순
             const totalItems = holdings.length + holdings2.length + holdings4.length;
             const totalTrades = trades.length;
@@ -7205,7 +7057,7 @@ ${analystSummary}
                         {autoBackupKeys.map(dk => {
                           let preview = "";
                           try {
-                            const raw = localStorage.getItem(`pm_autobackup_${dk}`);
+                            const raw = localStorage.getItem(`${prefix}pm_autobackup_${dk}`);
                             const obj = JSON.parse(raw);
                             const d = obj.data || {};
                             preview = `${(d.holdings?.length||0)+(d.holdings2?.length||0)+(d.holdings4?.length||0)}종목·${d.trades?.length||0}매매`;
@@ -7330,7 +7182,7 @@ ${analystSummary}
                                 dayKRW += inKRW * h.quantity;
                               });
                               if(Math.abs(dayKRW)<1) return null;
-                              const dayPct=gVal>0?(dayKRW/gVal)*100:0;
+                              const dayPct = dailyReturn(gVal, dayKRW);
                               const up=dayKRW>=0;
                               return(
                                 <span style={{background:"rgba(0,0,0,0.2)",borderRadius:"6px",padding:"2px 8px",fontSize:"12px",fontWeight:700,color:up?"#34d399":"#f87171"}}>
@@ -7627,7 +7479,7 @@ ${analystSummary}
         {mainTab === "p3" && (() => {
           const isaHoldings = holdings.filter(h => h.market === "ISA");
           const isaPortfolio = isaHoldings.map(h => {
-            const p = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || null;
+            const p = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices.GOLD : null);
             const cur = "KRW";
             const price = p?.price ?? h.avgPrice;
             const value = price * h.quantity;
@@ -7738,7 +7590,7 @@ ${analystSummary}
                             <MiniSparkline data={intradayData[h.ticker]} dayPct={h.chgPct||0} market={h.market} ticker={h.ticker} width={52} height={20}/>
                           </div>
                           <button onClick={()=>editingId===h.id?setEditingId(null):startEdit(h)} style={{background:"none",border:"1px solid rgba(6,182,212,0.4)",color:"#06b6d4",cursor:"pointer",fontSize:"11px",padding:"2px 8px",borderRadius:"6px",fontWeight:700}}>수정</button>
-                          <button onClick={()=>setHoldings(p=>p.filter(x=>x.id!==h.id))} style={{background:"none",border:"none",color:"#475569",cursor:"pointer",fontSize:"16px"}}>✕</button>
+                          <button onClick={()=>window.confirm(h.ticker+" 보유종목을 삭제할까요?") && setHoldings(p=>p.filter(x=>x.id!==h.id))} style={{background:"none",border:"none",color:"#475569",cursor:"pointer",fontSize:"16px"}}>✕</button>
                         </div>
                       </div>
                       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:"6px"}}>
@@ -8110,7 +7962,7 @@ ${analystSummary}
                             </div>
                             <div style={{display:"flex",gap:"6px"}}>
                               <button onClick={()=>editingId2===h.id?setEditingId2(null):startEdit2(h)} style={{background:"none",border:"1px solid rgba(234,179,8,0.4)",color:"#fbbf24",cursor:"pointer",fontSize:"11px",padding:"2px 8px",borderRadius:"5px",fontWeight:700}}>수정</button>
-                              <button onClick={()=>setHoldings2(p=>p.filter(x=>x.id!==h.id))} style={{background:"none",border:"none",color:"#475569",cursor:"pointer",fontSize:"16px"}}>✕</button>
+                              <button onClick={()=>window.confirm(h.ticker+" 보유종목을 삭제할까요?") && setHoldings2(p=>p.filter(x=>x.id!==h.id))} style={{background:"none",border:"none",color:"#475569",cursor:"pointer",fontSize:"16px"}}>✕</button>
                             </div>
                           </div>
                           <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:"5px"}}>
@@ -8460,7 +8312,8 @@ ${analystSummary}
                 if(t.type!=="sell") return null;
                 const qty=num(t.quantity,0), fee=num(t.fee,0);
                 if(isTradeUSCandidate(t)){
-                  const r=calculateUSRealizedTax(t,trades);
+                  const r=calculateUSRealizedTax(t,trades,taxOverrides[t.id]);
+                  if(r?.needsAvgPrice) return {missing:true};
                   if(r&&!r.needsAvgPrice&&r.profitUSD!=null&&r.acquisitionUSD>0){
                     return {cur:"USD",profit:r.profitUSD,pct:r.profitUSD/r.acquisitionUSD*100,profitKRW:r.profitKRW,costKRW:r.acquisitionKRW};
                   }
@@ -8926,7 +8779,7 @@ ${analystSummary}
         {mainTab === "p4" && (()=>{
           // RIA 포트폴리오 계산
           const riaPortfolio = holdings4.map(h => {
-            const p = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || null;
+            const p = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices.GOLD : null);
             const cur = h.market === "US" || (h.market === "ETF" && !/^[0-9]/.test(h.ticker)) ? "USD" : "KRW";
             const price = p?.price ?? h.avgPrice;
             const value = price * h.quantity;
@@ -9032,7 +8885,7 @@ ${analystSummary}
                           <div style={{display:"flex",gap:"6px"}}>
                             <button onClick={()=>runAiAnalysis(h)} style={{background:"rgba(99,102,241,0.15)",border:"1px solid rgba(99,102,241,0.4)",color:"#c7d2fe",cursor:"pointer",fontSize:"11px",padding:"2px 7px",borderRadius:"6px"}}>🤖</button>
                             <button onClick={()=>editingId4===h.id?setEditingId4(null):startEdit4(h)} style={{background:"none",border:"1px solid rgba(16,185,129,0.4)",color:"#6ee7b7",cursor:"pointer",fontSize:"11px",padding:"2px 8px",borderRadius:"6px",fontWeight:700}}>수정</button>
-                            <button onClick={()=>setHoldings4(p=>p.filter(x=>x.id!==h.id))} style={{background:"none",border:"none",color:"#475569",cursor:"pointer",fontSize:"16px"}}>✕</button>
+                            <button onClick={()=>window.confirm(h.ticker+" 보유종목을 삭제할까요?") && setHoldings4(p=>p.filter(x=>x.id!==h.id))} style={{background:"none",border:"none",color:"#475569",cursor:"pointer",fontSize:"16px"}}>✕</button>
                           </div>
                         </div>
                         <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:"5px"}}>
@@ -9159,8 +9012,8 @@ ${analystSummary}
 
         {/* ── 양도세 탭 ── */}
         {mainTab === "tax" && (()=>{
-          const sellTrades = trades.filter(t=>t.type==="sell");
-          const allH = [...holdings, ...holdings2, ...holdings4];
+          const sellTrades = trades.filter(generalSale);
+          const allH = holdings.filter(h => h.market !== "ISA" && !h.taxAccount);
           const getName = tk => allH.find(h=>tickerKey(h.ticker)===tickerKey(tk))?.name || sellTrades.find(t=>tickerKey(t.ticker)===tickerKey(tk))?.name || closedHoldings.find(h=>tickerKey(h.ticker)===tickerKey(tk))?.name || tk;
           const isUS = t => isTradeUSCandidate(typeof t === "string" ? { ticker:t } : t);
           const years = [...new Set(sellTrades.map(t=>t.date?.slice(0,4)).filter(Boolean))].sort().reverse();
@@ -9207,32 +9060,32 @@ ${analystSummary}
           const setTaxFinalOverride = (patch) => {
             const updated = { ...taxFinalOverrides, [taxYear]: { ...manualTaxEntry, ...patch, updatedAt: Date.now() } };
             setTaxFinalOverrides(updated);
-            try { localStorage.setItem("pm_tax_final_overrides", JSON.stringify(updated)); } catch {}
+            try { localStorage.setItem(prefix + "pm_tax_final_overrides", JSON.stringify(updated)); } catch {}
           };
           const clearTaxFinalOverride = () => {
             const updated = { ...taxFinalOverrides };
             delete updated[taxYear];
             setTaxFinalOverrides(updated);
-            try { localStorage.setItem("pm_tax_final_overrides", JSON.stringify(updated)); } catch {}
+            try { localStorage.setItem(prefix + "pm_tax_final_overrides", JSON.stringify(updated)); } catch {}
           };
           const fmt = v => v==null || !Number.isFinite(Number(v)) ? "-" : (v>=0?"+":"")+Math.round(v).toLocaleString()+"₩";
           const saveTaxOverride = (tradeId, avgPrice, memo="", basisFxRate="", sellFxRate="") => {
             const updated = {...taxOverrides,[tradeId]:{avgPrice:String(avgPrice),basisFxRate:String(basisFxRate||""),sellFxRate:String(sellFxRate||""),memo}};
             setTaxOverrides(updated);
-            try{localStorage.setItem("pm_tax_overrides",JSON.stringify(updated));}catch{}
+            try{localStorage.setItem(prefix + "pm_tax_overrides",JSON.stringify(updated));}catch{}
           };
           const clearTaxOverride = tradeId => {
             const updated = {...taxOverrides};
             delete updated[tradeId];
             setTaxOverrides(updated);
-            try{localStorage.setItem("pm_tax_overrides",JSON.stringify(updated));}catch{}
+            try{localStorage.setItem(prefix + "pm_tax_overrides",JSON.stringify(updated));}catch{}
           };
           return (
             <div style={{display:"flex",flexDirection:"column",gap:"16px",paddingBottom:"20px"}}>
               {/* ── 사전 양도세 계산기 (매도 시뮬레이션) ── */}
               {(()=>{
-                const usHoldings = [...holdings, ...holdings2, ...holdings4].filter(h =>
-                  h.market==="US" || (h.market==="ETF" && !/^[0-9]/.test(h.ticker))
+                const usHoldings = holdings.filter(h =>
+                  !h.taxAccount && isUsdHolding(h)
                 ).filter((v,i,arr)=>arr.findIndex(x=>x.ticker===v.ticker)===i);
 
                 const simItems = usHoldings.filter(h => preTaxItems[h.ticker] > 0);
@@ -9538,7 +9391,7 @@ ${analystSummary}
                                           if(!taxEditForm.avgPrice) return;
                                           const updated={...taxOverrides,[t.id]:{avgPrice:taxEditForm.avgPrice,basisFxRate:taxEditForm.basisFxRate||"",sellFxRate:taxEditForm.sellFxRate||"",memo:taxEditForm.memo}};
                                           setTaxOverrides(updated);
-                                          try{localStorage.setItem("pm_tax_overrides",JSON.stringify(updated));}catch{}
+                                          try{localStorage.setItem(prefix + "pm_tax_overrides",JSON.stringify(updated));}catch{}
                                           setTaxEditId(null);
                                           setTaxEditForm({avgPrice:'',memo:''});
                                         }} style={S.btn("#f59e0b",{fontSize:"12px",padding:"5px 12px",flex:1})}>
@@ -9553,7 +9406,7 @@ ${analystSummary}
                                             const updated={...taxOverrides};
                                             delete updated[t.id];
                                             setTaxOverrides(updated);
-                                            try{localStorage.setItem("pm_tax_overrides",JSON.stringify(updated));}catch{}
+                                            try{localStorage.setItem(prefix + "pm_tax_overrides",JSON.stringify(updated));}catch{}
                                             setTaxEditId(null);
                                             setTaxEditForm({avgPrice:'',memo:''});
                                           }} style={S.btn("#dc2626",{fontSize:"12px",padding:"5px 10px"})}>
@@ -9587,7 +9440,7 @@ ${analystSummary}
                                         const updated={...taxOverrides};
                                         delete updated[t.id];
                                         setTaxOverrides(updated);
-                                        try{localStorage.setItem("pm_tax_overrides",JSON.stringify(updated));}catch{}
+                                        try{localStorage.setItem(prefix + "pm_tax_overrides",JSON.stringify(updated));}catch{}
                                       }
                                       toast("✓ 매도 기록 삭제됨","success");
                                     }
@@ -11311,6 +11164,9 @@ ${analystSummary}
       )}
 
       <div style={{position:"fixed",bottom:isMobile?"calc(env(safe-area-inset-bottom,0px) + 12px)":"22px",right:isMobile?"10px":"22px",left:isMobile?"10px":"auto",display:"flex",flexDirection:"column-reverse",gap:"10px",zIndex:999,pointerEvents:"none"}}>
+        {(syncError || savingCount > 0 || !depositLedger.connected) && <div role="status" style={{background:syncError?"#991b1b":"#1e293b",color:"#fff",borderRadius:10,padding:12}}>
+          {syncError || (!depositLedger.connected ? "서버 연결 대기 중 · 저장 미확인" : "서버에 저장 중…")}
+        </div>}
         {toasts.map(t=>(
           <div key={t.id} style={{background:t.type==="up"?"rgba(16,185,129,0.18)":t.type==="down"?"rgba(239,68,68,0.18)":"rgba(30,41,59,0.96)",backdropFilter:"blur(14px)",border:`1px solid ${t.type==="up"?"rgba(16,185,129,0.45)":t.type==="down"?"rgba(239,68,68,0.45)":"rgba(255,255,255,0.12)"}`,padding:isMobile?"11px 13px":"14px 20px",borderRadius:"10px",fontSize:isMobile?"13px":"15px",fontWeight:700,maxWidth:isMobile?"100%":"320px",overflowWrap:"anywhere",boxShadow:"0 12px 34px rgba(0,0,0,0.34)"}}>
             {t.msg}
