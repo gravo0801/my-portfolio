@@ -313,7 +313,7 @@ function formatLabel(ts) {
 async function fetchCryptoHistory(ticker, range) {
   const id = CRYPTO_IDS[ticker.toUpperCase()] || ticker.toLowerCase();
   const days = range === "3mo" ? "90" : range === "6mo" ? "180" : "365";
-  const response = await fetch(`https://api.coingecko.com/api/v3/coins/${id}/market_chart?vs_currency=usd&days=${days}`, {
+  const response = await fetch(`https://api.coingecko.com/api/v3/coins/${id}/market_chart?vs_currency=krw&days=${days}`, {
     cache: "no-store",
     signal: AbortSignal.timeout(12000),
   });
