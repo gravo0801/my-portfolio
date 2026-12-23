@@ -1,3 +1,5 @@
+import CryptoPortfolio from "./CryptoPortfolio.jsx";
+import { primaryScope, cryptoQuoteKey, holdingQuote } from "./crypto-portfolio.js";
 import { dailyReturn, generalSale, accountPrefix, needsLedger, fingerprint, guardedWrite, preserveOriginal } from "./portfolio-safety.js";
 import DepositManager from "./DepositManager.jsx";
 import useDeposits from "./useDeposits.js";
@@ -840,10 +842,11 @@ async function fetchYahoo(ticker) {
 async function fetchCrypto(ticker) {
   try {
     const id = CRYPTO_IDS[ticker.toUpperCase()] || ticker.toLowerCase();
-    const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=krw&include_24hr_change=true`);
+    const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(id)}&vs_currencies=krw&include_24hr_change=true`, {signal:AbortSignal.timeout(6000)});
+    if (!r.ok) return null;
     const d = await r.json();
     const info = d[id];
-    return info ? { price: info.krw, changePercent: info.krw_24h_change, currency: "KRW" } : null;
+    return Number(info?.krw)>0 ? { price: info.krw, changePercent: info.krw_24h_change, currency: "KRW", source:"coingecko", quoteAt:Date.now() } : null;
   } catch { return null; }
 }
 
@@ -1045,7 +1048,7 @@ async function fetchHistory(ticker, market, range="3mo") {
     try {
       const id = CRYPTO_IDS[ticker.toUpperCase()] || ticker.toLowerCase();
       const days = range==="1d"?"1":range==="1wk"?"7":range==="1mo"?"30":range==="6mo"?"180":range==="1y"?"365":"90";
-      const r = await fetch(`https://api.coingecko.com/api/v3/coins/${id}/market_chart?vs_currency=usd&days=${days}`);
+      const r = await fetch(`https://api.coingecko.com/api/v3/coins/${id}/market_chart?vs_currency=krw&days=${days}`);
       const d = await r.json();
       return (d.prices||[]).map(([ts, price]) => ({
         date: new Date(ts).toLocaleDateString("ko-KR",{month:"numeric",day:"numeric"}),
@@ -2212,6 +2215,7 @@ function OverviewCard({ title, subtitle, items, prices, liveUsdKrw, color, onCli
 function MarketCommandCenter({
   portfolioAll,
   portfolio2,
+  portfolio4,
   prices: rawPrices,
   intradayData,
   liveUsdKrw,
@@ -2244,8 +2248,10 @@ function MarketCommandCenter({
   const moneyKRW = (value) => (Number(value) >= 0 ? "" : "-") + shortKRW(Math.abs(Number(value)||0)) + "원";
   const signedKRW = (value) => (Number(value) >= 0 ? "+" : "-") + shortKRW(Math.abs(Number(value)||0)) + "원";
   const signedPct = (value) => (Number(value) >= 0 ? "+" : "") + (Number(value)||0).toFixed(2) + "%";
-  const findPrice = (h) => prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market === "GOLD" ? prices.GOLD : null);
+  const findPrice = (h) => holdingQuote(prices,h);
   const accountKeyOf = (h, port) => {
+    if (port==="p5") return "가상자산";
+    if (port==="p4") return "RIA계좌";
     if (h.market === "ISA") return "ISA계좌";
     if (h.taxAccount) return h.taxAccount;
     if (port === "p2") return h.taxAccount || "절세계좌";
@@ -2258,8 +2264,9 @@ function MarketCommandCenter({
   };
 
   const rowsBase = [
-    ...(portfolioAll || []).map(h => ({ ...h, _portfolio: h.market === "ISA" ? "p3" : "p1" })),
+    ...(portfolioAll || []).map(h => ({ ...h, _portfolio: primaryScope(h) })),
     ...(portfolio2 || []).map(h => ({ ...h, _portfolio: "p2" })),
+    ...(portfolio4 || []).map(h => ({ ...h, _portfolio: "p4" })),
   ].filter(h => h && !isHidden(h, h._portfolio));
 
   const rows = rowsBase.map(h => {
@@ -2320,6 +2327,8 @@ function MarketCommandCenter({
     { key:"p1", label:"일반", color:"#818cf8", rows:enrichedRows.filter(r => r._portfolio === "p1") },
     { key:"p3", label:"ISA", color:"#22d3ee", rows:enrichedRows.filter(r => r._portfolio === "p3") },
     { key:"p2", label:"절세", color:"#fbbf24", rows:enrichedRows.filter(r => r._portfolio === "p2") },
+    { key:"p4", label:"RIA", color:"#34d399", rows:enrichedRows.filter(r=>r._portfolio==="p4") },
+    { key:"p5", label:"가상자산", color:"#a855f7", rows:enrichedRows.filter(r=>r._portfolio==="p5") },
   ].filter(g => g.rows.length);
 
   const marketGroups = Object.entries(
@@ -2406,7 +2415,7 @@ function MarketCommandCenter({
               </span>
               <span style={{textAlign:"right",whiteSpace:"nowrap"}}>
                 <span style={{display:"block",fontSize:"12px",fontWeight:900,color:dayColor,lineHeight:1.2}}>{signedPct(row.dayPnlPct)}</span>
-                <span style={{display:"block",fontSize:"10px",color:row.pnlKRW >= 0 ? "#34d399" : "#f87171",marginTop:"1px"}}>{signedKRW(row.pnlKRW)}</span>
+                <span style={{display:"block",fontSize:"10px",color:(title==="오늘 움직임 큰 종목"?row.dayPnlKRW:row.pnlKRW) >= 0 ? "#34d399" : "#f87171",marginTop:"1px"}}>{signedKRW(title==="오늘 움직임 큰 종목"?row.dayPnlKRW:row.pnlKRW)}</span>
               </span>
             </button>
           );
@@ -2928,7 +2937,7 @@ function SectorMarketHeatmap({ rows, isMobile, liveUsdKrw, onSelectStock, loadin
   );
 }
 
-function OverviewPanel({ portfolio, portfolio2, holdings, holdings2, prices: rawPrices, snapshots, liveUsdKrw, isMobile, onSelectAccount, setSelectedStock, hiddenAccounts=[] }) {
+function OverviewPanel({ portfolio, portfolio2, portfolio4=[], holdings, holdings2, prices: rawPrices, snapshots, liveUsdKrw, isMobile, onSelectAccount, setSelectedStock, hiddenAccounts=[] }) {
   const [ovCurrMode, setOvCurrMode] = useState("KRW");
   const prices = rawPrices || {};
   const [viewMode, setViewMode] = useState("account"); // account | broker | region
@@ -2938,9 +2947,11 @@ function OverviewPanel({ portfolio, portfolio2, holdings, holdings2, prices: raw
 
   // portfolio = ISA 포함 holdings + portfolio2
   // 토글에 따른 계좌별 필터링
-  const allItems = [...portfolio, ...portfolio2].filter(h => {
+  const allItems = [...portfolio, ...portfolio2, ...portfolio4.map(h=>({...h,_portfolio:"p4"}))].filter(h => {
+    if(h._portfolio==="p4")return !hiddenAccounts.includes("RIA계좌");
+    if(h.market==="CRYPTO" && portfolio.includes(h))return !hiddenAccounts.includes("가상자산");
     // 일반종합: portfolio 중 ISA/펀드/연금 아닌 종목
-    const isGeneral = !["연금저축1(신한금융투자)","연금저축2(미래에셋증권)","IRP(미래에셋증권)"].includes(h.taxAccount) && h.market !== "ISA" && !h.taxAccount;
+    const isGeneral = !["연금저축1(신한금융투자)","연금저축2(미래에셋증권)","IRP(미래에셋증권)"].includes(h.taxAccount) && h.market !== "ISA" && h.market !== "CRYPTO" && !h.taxAccount;
     if (hiddenAccounts.includes("일반종합계좌") && isGeneral) return false;
     if (hiddenAccounts.includes("ISA계좌") && h.market === "ISA") return false;
     if (hiddenAccounts.includes("연금저축1(신한금융투자)") && h.taxAccount === "연금저축1(신한금융투자)") return false;
@@ -2957,17 +2968,19 @@ function OverviewPanel({ portfolio, portfolio2, holdings, holdings2, prices: raw
 
   // 계좌별 그룹 - 일반종합계좌 / ISA / 절세계좌
   const isa_items   = portfolio.filter(h => h.market === "ISA");
-  const gen_items   = portfolio.filter(h => h.market !== "ISA" && !["연금저축1(신한금융투자)","연금저축2(미래에셋증권)","IRP(미래에셋증권)"].includes(h.taxAccount));
+  const gen_items   = portfolio.filter(h => primaryScope(h)==="p1" && !["연금저축1(신한금융투자)","연금저축2(미래에셋증권)","IRP(미래에셋증권)"].includes(h.taxAccount));
   const ACCOUNT_GROUPS = [
-    { key:"일반종합계좌", title:"일반종합계좌", subtitle:"주식·코인·금현물", color:"#6366f1", items: gen_items },
+    { key:"일반종합계좌", title:"일반종합계좌", subtitle:"주식·금현물", color:"#6366f1", items: gen_items },
     { key:"ISA계좌", title:"ISA 계좌", subtitle:"중개형 ISA", color:"#06b6d4", items: isa_items },
+    { key:"RIA계좌", title:"RIA", color:"#34d399", items:portfolio4 },
+    { key:"가상자산", title:"P5 가상자산", color:"#a855f7", items:portfolio.filter(h=>primaryScope(h)==="p5") },
     { key:"연금저축1(신한금융투자)", title:"연금저축1", subtitle:"신한금융투자", color:"#10b981",
       items: portfolio2.filter(h=>h.taxAccount==="연금저축1(신한금융투자)") },
     { key:"연금저축2(미래에셋증권)", title:"연금저축2", subtitle:"미래에셋증권", color:"#f59e0b",
       items: portfolio2.filter(h=>h.taxAccount==="연금저축2(미래에셋증권)") },
     { key:"IRP(미래에셋증권)", title:"IRP", subtitle:"미래에셋증권", color:"#a855f7",
       items: portfolio2.filter(h=>h.taxAccount==="IRP(미래에셋증권)") },
-  ].filter(g => g.items.length > 0);
+  ].filter(g => g.items.length > 0 && !hiddenAccounts.includes(g.key));
 
   // 증권사별 그룹
   const brokerMap = {};
@@ -2981,8 +2994,8 @@ function OverviewPanel({ portfolio, portfolio2, holdings, holdings2, prices: raw
   }));
 
   // 국내/해외별
-  const domestic = allItems.filter(h => h.market==="KR" || h.market==="ISA" || h.market==="GOLD");
-  const overseas = allItems.filter(h => h.market==="US" || h.market==="ETF");
+  const domestic = allItems.filter(h => h.market==="KR" || h.market==="ISA" || h.market==="GOLD" || (h.market==="ETF"&&!isUsdHolding(h)));
+  const overseas = allItems.filter(h => isUsdHolding(h));
   const crypto   = allItems.filter(h => h.market==="CRYPTO");
   const REGION_GROUPS = [
     { key:"domestic", title:"국내 주식", subtitle:"KR · ISA · 금현물", color:"#6366f1", items: domestic },
@@ -3012,7 +3025,7 @@ function OverviewPanel({ portfolio, portfolio2, holdings, holdings2, prices: raw
       <div style={{background:"linear-gradient(135deg,rgba(99,102,241,0.12),rgba(16,185,129,0.08))",border:"1px solid rgba(99,102,241,0.25)",borderRadius:"16px",padding:"20px"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:"14px",flexWrap:"wrap",gap:"8px"}}>
           <div>
-            <div style={{fontSize:"13px",color:"#64748b",fontWeight:700,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:"4px"}}>선택 계좌 P1~P3 · 환차손익 제외</div>
+            <div style={{fontSize:"13px",color:"#64748b",fontWeight:700,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:"4px"}}>선택 계좌 P1~P5 · 환차손익 제외</div>
             <div style={{display:"flex",alignItems:"center",gap:"8px",marginBottom:"4px"}}>
               <div style={{fontSize:isMobile?"24px":"30px",fontWeight:800,color:"#f8fafc",letterSpacing:"-0.05em"}}>
                 <AnimatedNumber
@@ -3035,7 +3048,7 @@ function OverviewPanel({ portfolio, portfolio2, holdings, holdings2, prices: raw
             {(()=>{
               let dayKRW=0;
               allItems.forEach(h=>{
-                const p2=prices[h.ticker];
+                const p2=holdingQuote(prices,h);
                 if(!p2) return;
                 const pct = p2.regularChangePercent??p2.changePercent??0;
                 const px  = p2.price??0;
@@ -3210,7 +3223,7 @@ function AccountDetail({ title, items, prices, snapshots, onClose, isMobile, liv
   const fmtP = (n) => (n >= 0 ? "+" : "") + Number(n).toFixed(2) + "%";
 
   const portfolio = items.map(h => {
-    const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices.GOLD : null);
+    const p   = holdingQuote(prices,h);
     const cur = h.market === "US" ? "USD"
       : h.market === "ETF" && !h.ticker.includes(".KS") && !h.ticker.includes(".KQ") && !/^[0-9]/.test(h.ticker) ? "USD"
       : "KRW"; // 한국 ETF (숫자 티커) → KRW
@@ -4647,10 +4660,18 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     const stockItems  = allItems.filter(h => h.market !== "CRYPTO" && h.market !== "GOLD");
 
     // 코인
-    await Promise.all(cryptoItems.map(async h => {
-      const raw = await fetchCrypto(h.ticker);
-      if (raw) next[h.ticker] = { price: Math.round(raw.price * liveUsdKrw), changePercent: raw.changePercent, currency: "KRW" };
-    }));
+    if (cryptoItems.length) {
+      let quotes = {};
+      try {
+        const response = await fetch("/api/crypto-quotes", {signal:AbortSignal.timeout(8500)});
+        if (response.ok) quotes = (await response.json()).quotes || {};
+      } catch {}
+      await Promise.all([...new Set(cryptoItems.map(h=>String(h.ticker).trim().toUpperCase()))].map(async ticker=>{
+        const key=cryptoQuoteKey(ticker);
+        const raw=quotes[key] || await fetchCrypto(ticker);
+        if (raw?.currency==="KRW" && Number(raw.price)>0) next[key]=raw;
+      }));
+    }
 
     // 금현물
     if (goldItems.length > 0) {
@@ -4875,7 +4896,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
 
     // ── 3. 결과 저장 + 알람 체크 ──────────────────────────────────
     // 성공/실패 현황
-    const allTickers = [...holdings,...holdings2,...holdings4,...watchlist].map(h=>h.ticker);
+    const allTickers = [...holdings,...holdings2,...holdings4,...watchlist].map(h=>h.market==="CRYPTO"?cryptoQuoteKey(h.ticker):h.ticker);
     const succeeded = allTickers.filter(t => next[t] || next[t+".KS"] || next[t+".KQ"]).length;
     const failed = allTickers.length - succeeded;
 
@@ -4887,6 +4908,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
         Object.entries(merged).forEach(([k,v]) => {
           cacheOnly[k] = {
             price: v.price,
+            source:v.source, quoteAt:v.quoteAt,
             regularPrice: v.regularPrice,
             currency: v.currency,
             changePercent: v.changePercent ?? 0,
@@ -4915,14 +4937,14 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
 
     // 관심종목 목표가 알림
     watchlist.forEach(w => {
-      const p = next[w.ticker]; if (!p) return;
+      const p = holdingQuote(next,w); if (!p) return;
       const price = p.price;
       if (w.targetBuy  && price <= +w.targetBuy)  toast(`🎯 ${w.ticker} 목표 매수가 ${Math.round(+w.targetBuy).toLocaleString()}₩ 도달!`, "up");
       if (w.targetSell && price >= +w.targetSell) toast(`🎯 ${w.ticker} 목표 매도가 ${Math.round(+w.targetSell).toLocaleString()}₩ 도달!`, "down");
     });
     // 가격 알람
     alerts.filter(a => a.enabled).forEach(a => {
-      const p = next[a.ticker]; if (!p) return;
+      const p = a.market==="CRYPTO"?holdingQuote(next,a):next[a.ticker]; if (!p) return;
       if (a.direction === "down" && p.changePercent <= -(+a.threshold)) toast(`📉 ${a.ticker} ${a.threshold}% 이상 하락!`, "down");
       if (a.direction === "up"   && p.changePercent >= +(+a.threshold)) toast(`📈 ${a.ticker} ${a.threshold}% 이상 상승!`, "up");
     });
@@ -4989,7 +5011,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
 
   const marketCur = (market) => (market === "US" || market === "ETF") ? "USD" : "KRW";
   // P1: ISA 제외 (P3 탭으로 분리)
-  const holdingsP1 = holdings.filter(h => h.market !== "ISA");
+  const holdingsP1 = holdings.filter(h => primaryScope(h)==="p1");
   const suspiciousP1TradeBatches = findSuspiciousTradeBatches(
     trades,
     new Set(holdingsP1.map(h => h.ticker))
@@ -4998,7 +5020,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   const toKRWLive = (v, cur) => cur === "KRW" ? v : v * liveUsdKrw;
   // ISA 포함 전체 포트폴리오 (전체현황용)
   const portfolioAll = holdings.map(h => {
-    const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices.GOLD : null);
+    const p   = holdingQuote(prices,h);
     const cur = h.market === "US" ? "USD"
       : h.market === "ETF" ? (isUsdHolding(h) ? "USD" : "KRW")
       : "KRW";
@@ -5014,7 +5036,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     return { ...h, value, cost, cur, price, hasLive:!!p, pnlPct, pnlAmt:pnl, chgAmt, chgPct, regChgAmt, regChgPct };
   });
   const portfolio = holdingsP1.map(h => {
-    const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices.GOLD : null);
+    const p   = holdingQuote(prices,h);
     const cur = h.market === "US" ? "USD"
       : h.market === "ETF" ? (isUsdHolding(h) ? "USD" : "KRW")
       : "KRW"; // KR, ISA, CRYPTO, GOLD, GOLD 모두 원화
@@ -5046,7 +5068,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
       preMarketPrice, preMarketChangePercent, postMarketPrice, postMarketChangePercent };
   });
   const portfolio2 = holdings2.map(h => {
-    const p   = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices["GOLD"] : null);
+    const p   = holdingQuote(prices,h);
     const cur = h.market === "US" ? "USD"
       : h.market === "ETF" ? (isUsdHolding(h) ? "USD" : "KRW")
       : "KRW";
@@ -5061,6 +5083,16 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     return { ...h, price, value, cost, pnl, pnlPct, cur, chgPct: p?.changePercent??0, chgAmt:chgAmt2, regChgPct:regChgPct2, regChgAmt:regChgAmt2, hasLive:!!p, marketState:p?.marketState };
   });
   const portfolio3 = portfolioAll.filter(h => h.market === "ISA");
+  const portfolio5 = portfolioAll.filter(h => h.market === "CRYPTO");
+  const portfolio4 = holdings4.map(h => {
+    const p = holdingQuote(prices,h), cur=isUsdHolding(h)?"USD":"KRW";
+    const price=p?.price??h.avgPrice, value=price*h.quantity, cost=h.avgPrice*h.quantity;
+    const chgPct=p?.changePercent??0, chgAmt=p?.changeAmount??0;
+    return {...h,price,value,cost,cur,pnlAmt:value-cost,pnlPct:cost>0?(value-cost)/cost*100:0,chgPct,chgAmt,regChgPct:p?.regularChangePercent??chgPct,regChgAmt:p?.regularChangeAmount??chgAmt,hasLive:!!p};
+  });
+  const total4Val=portfolio4.reduce((n,h)=>n+toKRWLive(h.value,h.cur),0), total4Cost=portfolio4.reduce((n,h)=>n+toKRWLive(h.cost,h.cur),0);
+  const total5Val=portfolio5.reduce((n,h)=>n+h.value,0), total5Cost=portfolio5.reduce((n,h)=>n+h.cost,0);
+  const total4Ret=total4Cost>0?(total4Val-total4Cost)/total4Cost*100:0, total5Ret=total5Cost>0?(total5Val-total5Cost)/total5Cost*100:0;
 
   const totalCost = portfolio.reduce((s, h) => s + toKRWLive(h.cost,  h.cur), 0);
   const totalVal  = portfolio.reduce((s, h) => s + toKRWLive(h.value, h.cur), 0);
@@ -5083,7 +5115,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   })).filter(d => d.value > 0);
 
   const performanceHoldings = useMemo(() => [
-    ...holdings.map(h=>({...h,portfolio:h.market==="ISA"?"p3":"p1"})),
+    ...holdings.map(h=>({...h,portfolio:primaryScope(h)})),
     ...holdings2.map(h=>({...h,portfolio:"p2"})),
     ...holdings4.map(h=>({...h,portfolio:"p4"})),
   ], [holdings,holdings2,holdings4]);
@@ -5103,7 +5135,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     })().catch(()=>{});
     return ()=>{cancelled=true;};
   },[loaded,performanceDates]);
-  const fxMetrics = useMemo(()=>Object.fromEntries(["all","p1","p2","p3","p4"].map(scope=>[
+  const fxMetrics = useMemo(()=>Object.fromEntries(["all","p1","p2","p3","p4","p5"].map(scope=>[
     scope,calculatePerformance(scope==="all"?performanceHoldings:performanceHoldings.filter(h=>h.portfolio===scope),prices,performanceFx,trades,performanceHistory)
   ])),[performanceHoldings,prices,performanceFx,trades,performanceHistory]);
   const fxSnapshotMetrics = Object.fromEntries(Object.entries(fxMetrics).map(([key,{rows,...metric}])=>[key,metric]));
@@ -5123,6 +5155,8 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     p1: makeSnapshotMetric(totalVal, totalCost, totalPnL, totalRet),
     p2: makeSnapshotMetric(total2Val, total2Cost, total2PnL, total2Ret),
     p3: makeSnapshotMetric(total3Val, total3Cost, total3PnL, total3Ret),
+    p4: makeSnapshotMetric(total4Val,total4Cost,total4Val-total4Cost,total4Ret),
+    p5: makeSnapshotMetric(total5Val,total5Cost,total5Val-total5Cost,total5Ret),
   };
 
   // 스냅샷 저장: 가격 갱신 후 30초 간격으로 기록
@@ -5151,8 +5185,8 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     const hasPortfolioValue = Object.values(portfolioSnapshotMetrics).some(m => m.totalValue > 0);
     if (!loaded || (!hasPortfolioValue && !(fxSnapshotMetrics.all.totalValue>0))) return;
     if (!depositLedger.connected || syncError || savingCount || performanceHoldings.some(h => {
-      const q = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" && prices.GOLD);
-      return !(Number(q?.price)>0) || (q.currency && q.currency !== (isUsdHolding(h) ? "USD" : "KRW"));
+      const q = holdingQuote(prices,h);
+      return !(Number(q?.price)>0) || (h.market==="CRYPTO" && (!q.quoteAt || Date.now()-q.quoteAt>15*60000)) || (q.currency && q.currency !== (isUsdHolding(h) ? "USD" : "KRW"));
     })) return;
     const now2 = Date.now();
     const lastSnap = snapshotsRef.current.length
@@ -5168,6 +5202,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
       fxPerformance: fxSnapshotMetrics,
       fxQuote: performanceFx,
       performanceVersion: 2,
+      p1ScopeVersion:2,
     };
     const newSnaps = compactSnapshotsForCalendar([...snapshotsRef.current, snap]);
     setSnapshots(newSnaps);
@@ -5302,8 +5337,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     if (!h) return "p1";
     if (holdings2.some(x => x.id === h.id)) return "p2";
     if (holdings4.some(x => x.id === h.id)) return "p4";
-    if (h.market === "ISA") return "p3";
-    return "p1";
+    return primaryScope(h);
   };
   const taxAccountKey = (trade) => {
     const port = trade?.portfolio || "p1";
@@ -5396,7 +5430,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
   useEffect(() => {
     if (!loaded) return;
     const current = [
-      ...holdings.map(h => ({ h, portfolio:h.market === "ISA" ? "p3" : "p1" })),
+      ...holdings.map(h => ({ h, portfolio:primaryScope(h) })),
       ...holdings2.map(h => ({ h, portfolio:"p2" })),
       ...holdings4.map(h => ({ h, portfolio:"p4" })),
     ];
@@ -5872,7 +5906,7 @@ function PortfolioApp({ syncKey, dataKey, dataPath, authUid, onLogout }) {
     try { analyst = await fetchAnalyst(h.ticker, h.market); } catch {}
 
     // 2) Claude AI 의견 요청
-    const cur = h.market === "US" || (h.market === "ETF" && !/^[0-9]/.test(h.ticker)) ? "USD" : "KRW";
+    const cur = isUsdHolding(h) ? "USD" : "KRW";
     const px  = parseFloat(h.price)  || 0;
     const avg = parseFloat(h.avgPrice) || 0;
     const priceStr = cur === "USD" ? `$${px.toFixed(2)}`  : `${Math.round(px).toLocaleString()}₩`;
@@ -6180,7 +6214,7 @@ ${analystSummary}
             <div style={{fontSize:"13px",color:"#a5b4fc",fontWeight:700,marginBottom:"12px"}}>✏️ {h.ticker} 수정</div>
             <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"8px"}}>
               <div><div style={{fontSize:"12px",color:"#64748b",marginBottom:"4px"}}>종목명</div><input value={editForm.name} onChange={e=>setEditForm(p=>({...p,name:e.target.value}))} style={{...S.inp,fontSize:"13px",padding:"8px 10px"}}/></div>
-              <div><div style={{fontSize:"12px",color:"#64748b",marginBottom:"4px"}}>시장</div><select value={editForm.market} onChange={e=>setEditForm(p=>({...p,market:e.target.value}))} style={{...S.inp,appearance:"none",fontSize:"13px",padding:"8px 10px"}}><option value="KR">한국주식</option><option value="ISA">한국주식(ISA)</option><option value="US">미국주식</option><option value="ETF">ETF</option><option value="CRYPTO">암호화폐</option><option value="GOLD">금현물</option></select></div>
+              <div><div style={{fontSize:"12px",color:"#64748b",marginBottom:"4px"}}>시장</div><select value={editForm.market} onChange={e=>setEditForm(p=>({...p,market:e.target.value}))} style={{...S.inp,appearance:"none",fontSize:"13px",padding:"8px 10px"}}><option value="KR">한국주식</option><option value="ISA">한국주식(ISA)</option><option value="US">미국주식</option><option value="ETF">ETF</option><option value="GOLD">금현물</option></select></div>
               <div><div style={{fontSize:"12px",color:"#64748b",marginBottom:"4px"}}>수량</div><input type="number" value={editForm.quantity} onChange={e=>setEditForm(p=>({...p,quantity:e.target.value}))} style={{...S.inp,fontSize:"13px",padding:"8px 10px"}}/></div>
               <div><div style={{fontSize:"12px",color:"#64748b",marginBottom:"4px"}}>현재 평단가</div><input type="number" value={editForm.avgPrice} onChange={e=>setEditForm(p=>({...p,avgPrice:e.target.value}))} style={{...S.inp,fontSize:"13px",padding:"8px 10px"}}/></div>
               <div style={{gridColumn:"1/-1"}}><div style={{fontSize:"12px",color:"#64748b",marginBottom:"4px"}}>증권사</div>
@@ -6287,7 +6321,7 @@ ${analystSummary}
           <div style={{fontSize:"13px",color:"#a5b4fc",fontWeight:700,marginBottom:"10px"}}>✏️ {h.ticker} 수정</div>
           <div style={{display:"flex",flexDirection:"column",gap:"8px"}}>
             <input placeholder="종목명" value={editForm.name} onChange={e=>setEditForm(p=>({...p,name:e.target.value}))} style={{...S.inp,fontSize:"14px",padding:"8px 10px"}}/>
-            <select value={editForm.market} onChange={e=>setEditForm(p=>({...p,market:e.target.value}))} style={{...S.inp,appearance:"none",fontSize:"14px",padding:"8px 10px"}}><option value="KR">한국주식</option><option value="ISA">한국주식(ISA)</option><option value="US">미국주식</option><option value="ETF">ETF</option><option value="CRYPTO">암호화폐</option><option value="GOLD">금현물</option></select>
+            <select value={editForm.market} onChange={e=>setEditForm(p=>({...p,market:e.target.value}))} style={{...S.inp,appearance:"none",fontSize:"14px",padding:"8px 10px"}}><option value="KR">한국주식</option><option value="ISA">한국주식(ISA)</option><option value="US">미국주식</option><option value="ETF">ETF</option><option value="GOLD">금현물</option></select>
             <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"8px"}}>
               <input placeholder="수량" type="number" value={editForm.quantity} onChange={e=>setEditForm(p=>({...p,quantity:e.target.value}))} style={{...S.inp,fontSize:"14px",padding:"8px 10px"}}/>
               <input placeholder="평단가" type="number" value={editForm.avgPrice} onChange={e=>setEditForm(p=>({...p,avgPrice:e.target.value}))} style={{...S.inp,fontSize:"14px",padding:"8px 10px"}}/>
@@ -6365,13 +6399,17 @@ ${analystSummary}
       const safeNum = value => Number.isFinite(Number(value)) ? Number(value) : "";
       const accountLabel = (h, portfolioKey) => {
         if (portfolioKey === "P3") return "ISA";
+        if (portfolioKey === "P5") return h.broker || "거래소 미지정";
+        if (portfolioKey === "P4") return h.broker || "RIA";
         if (portfolioKey === "P2") return h.taxAccount || h.broker || "절세계좌";
         return h.broker || MARKET_LABEL[h.market] || "일반계좌";
       };
       const sourceGroups = [
         { key:"P1", label:"포트폴리오1", rows:portfolio },
         { key:"P2", label:"포트폴리오2", rows:portfolio2 },
-        { key:"P3", label:"포트폴리오3(ISA)", rows:portfolioAll.filter(h => h.market === "ISA") },
+        { key:"P3", label:"포트폴리오3(ISA)", rows:portfolio3 },
+        { key:"P4", label:"RIA", rows:portfolio4 },
+        { key:"P5", label:"가상자산", rows:portfolio5 },
       ];
       const baseRows = sourceGroups.flatMap(group => (group.rows || []).map(h => {
         const cur = h.cur || marketCur(h.market);
@@ -6562,6 +6600,8 @@ ${analystSummary}
  ${sheet("P1", rowsForPortfolio("P1"))}
  ${sheet("P2", rowsForPortfolio("P2"))}
  ${sheet("P3_ISA", rowsForPortfolio("P3"))}
+ ${sheet("P4_RIA", rowsForPortfolio("P4"))}
+ ${sheet("P5_CRYPTO", rowsForPortfolio("P5"))}
  ${sheet("Allocation", allocationRows)}
  ${sheet("Trades_Recent", tradeRows)}
 </Workbook>`;
@@ -6865,13 +6905,13 @@ ${analystSummary}
         )}
         {/* 포트폴리오 선택 탭 */}
         <div style={{ display:"flex", gap:"4px", marginTop:isMobile?"3px":"6px", marginBottom:isMobile?"2px":"4px", overflowX:isMobile?"auto":"visible", flexWrap:isMobile?"nowrap":"wrap", paddingBottom:isMobile?"2px":0 }}>
-          {[["overview","🏠 전체현황"],["deposits","💸 입금 관리"],["p1","📊 포트폴리오1"],["p2","🏦 포트폴리오2"],["p3","💧 포트폴리오3"],["p4","🇰🇷 RIA"],["sectors","🧱 히트맵/섹터"],["tax","💰 양도세"],["calendar","📅 캘린더"],["simulator","🧮 시뮬레이터"],["fx-settings","⚙️ 환율 설정"]].map(([id,label])=>(
+          {[["overview","🏠 전체현황"],["deposits","💸 입금 관리"],["p1","📊 포트폴리오1"],["p2","🏦 포트폴리오2"],["p3","💧 포트폴리오3"],["p4","🇰🇷 RIA"],["p5","🪙 가상자산"],["sectors","🧱 히트맵/섹터"],["tax","💰 양도세"],["calendar","📅 캘린더"],["simulator","🧮 시뮬레이터"],["fx-settings","⚙️ 환율 설정"]].map(([id,label])=>(
             <button key={id} onClick={()=>{setMainTab(id);setTab("portfolio");}} style={{ background:mainTab===id?"rgba(99,102,241,0.3)":"rgba(255,255,255,0.04)", border:mainTab===id?"1px solid rgba(99,102,241,0.55)":"1px solid rgba(255,255,255,0.08)", color:mainTab===id?"#c7d2fe":"#64748b", padding:isMobile?"5px 10px":"6px 16px", borderRadius:"8px", cursor:"pointer", fontSize:isMobile?"11px":"13px", fontWeight:mainTab===id?800:500, letterSpacing:"-0.01em", fontFamily:FONT, flexShrink:0 }}>
-              {isMobile?(id==="deposits"?"입금 관리":id==="overview"?"전광판":id==="p1"?"P1":id==="p2"?"P2":id==="p3"?"P3":id==="p4"?"RIA":id==="sectors"?"히트맵":id==="tax"?"양도세":id==="calendar"?"캘린더":id==="fx-settings"?"환율 설정":"시뮬"):label}
+              {isMobile?(id==="deposits"?"입금 관리":id==="overview"?"전광판":id==="p1"?"P1":id==="p2"?"P2":id==="p3"?"P3":id==="p4"?"RIA":id==="p5"?"P5 코인":id==="sectors"?"히트맵":id==="tax"?"양도세":id==="calendar"?"캘린더":id==="fx-settings"?"환율 설정":"시뮬"):label}
             </button>
           ))}
         </div>
-        {(mainTab !== "deposits" && mainTab !== "overview" && mainTab !== "tax" && mainTab !== "calendar" && mainTab !== "p4" && mainTab !== "simulator" && mainTab !== "sectors" && mainTab !== "fx-settings") && (
+        {(mainTab !== "deposits" && mainTab !== "overview" && mainTab !== "tax" && mainTab !== "calendar" && mainTab !== "p4" && mainTab !== "p5" && mainTab !== "simulator" && mainTab !== "sectors" && mainTab !== "fx-settings") && (
           <div style={{ display:"flex", gap:"3px", flexWrap:"wrap" }}>
             {tabs.map(([id, label]) => (
               <button key={id} onClick={() => setTab(id)} style={{ background:tab===id?"rgba(99,102,241,0.2)":"transparent", border:tab===id?"1px solid rgba(99,102,241,0.4)":"1px solid transparent", color:tab===id?"#a5b4fc":"#475569", padding:isMobile?"4px 9px":"5px 12px", borderRadius:"7px", cursor:"pointer", fontSize:isMobile?"11px":"12px", fontWeight:tab===id?700:500, letterSpacing:"-0.01em", fontFamily:FONT }}>
@@ -6899,6 +6939,8 @@ ${analystSummary}
             const ACCTS = [
               {key:"일반종합계좌",label:"일반종합",color:"#6366f1"},
               {key:"ISA계좌",label:"ISA",color:"#06b6d4"},
+              {key:"RIA계좌",label:"RIA",color:"#34d399"},
+              {key:"가상자산",label:"가상자산",color:"#a855f7"},
               {key:"연금저축1(신한금융투자)",label:"연금저축1",color:"#10b981"},
               {key:"연금저축2(미래에셋증권)",label:"연금저축2",color:"#8b5cf6"},
               {key:"IRP(미래에셋증권)",label:"IRP",color:"#f59e0b"},
@@ -6929,6 +6971,7 @@ ${analystSummary}
           <MarketCommandCenter
             portfolioAll={portfolioAll}
             portfolio2={portfolio2}
+            portfolio4={portfolio4}
             prices={prices}
             intradayData={intradayData}
             liveUsdKrw={liveUsdKrw}
@@ -6947,7 +6990,7 @@ ${analystSummary}
             <summary style={{cursor:"pointer",listStyle:"none",display:"flex",justifyContent:"space-between",alignItems:"center",gap:"8px"}}>
               <div>
                 <div style={{fontSize:"13px",fontWeight:900,color:"#e2e8f0"}}>계좌별 요약 보기</div>
-                <div style={{fontSize:"10px",color:"#64748b",marginTop:"1px"}}>P1~P3 주가 기준 요약입니다. 환차손익 포함 전체 수익률은 상단에서 확인하세요.</div>
+                <div style={{fontSize:"10px",color:"#64748b",marginTop:"1px"}}>P1~P5 주가 기준 요약입니다. 환차손익 포함 전체 수익률은 상단에서 확인하세요.</div>
               </div>
               <span style={{fontSize:"11px",color:"#64748b",whiteSpace:"nowrap"}}>펼치기</span>
             </summary>
@@ -6955,6 +6998,7 @@ ${analystSummary}
               <OverviewPanel
                 portfolio={portfolioAll}
                 portfolio2={portfolio2}
+            portfolio4={portfolio4}
                 hiddenAccounts={hiddenAccounts}
                 holdings={holdings}
                 holdings2={holdings2}
@@ -7103,7 +7147,7 @@ ${analystSummary}
 
           {/* ── 증권사별 / 국내해외별 테이블 뷰 ── */}
           {(overviewTab==="broker"||overviewTab==="market") && (()=>{
-            const allP = [...portfolio, ...portfolio2];
+            const allP = portfolio;
 
             // 그룹 정의
             const getGroups = () => {
@@ -7173,7 +7217,7 @@ ${analystSummary}
                             {(()=>{
                               let dayKRW=0;
                               g.items.forEach(h=>{
-                                const p2=prices[h.ticker];
+                                const p2=holdingQuote(prices,h);
                                 if(!p2) return;
                                 const pct = p2.regularChangePercent??p2.changePercent??0;
                                 const px  = p2.price??0;
@@ -7381,10 +7425,10 @@ ${analystSummary}
               {showForm==="h" && (
                 <div style={{ background:"rgba(0,0,0,0.35)", borderRadius:"12px", padding:"14px", marginBottom:"14px", border:"1px solid rgba(99,102,241,0.35)" }}>
                   <div style={{ display:"grid", gridTemplateColumns:isMobile?"1fr":"1fr 1fr", gap:"8px" }}>
-                    <input placeholder="티커 (예: 005930, AAPL, BTC)" value={hForm.ticker} onChange={e=>setHForm(p=>({...p,ticker:e.target.value.toUpperCase()}))} style={S.inp}/>
+                    <input placeholder="티커 (예: 005930, AAPL)" value={hForm.ticker} onChange={e=>setHForm(p=>({...p,ticker:e.target.value.toUpperCase()}))} style={S.inp}/>
                     <input placeholder="종목명" value={hForm.name} onChange={e=>setHForm(p=>({...p,name:e.target.value}))} style={S.inp}/>
                     <select value={hForm.market} onChange={e=>setHForm(p=>({...p,market:e.target.value}))} style={{...S.inp,appearance:"none"}}>
-                      <option value="KR">한국주식</option><option value="ISA">한국주식(ISA)</option><option value="US">미국주식</option><option value="ETF">ETF</option><option value="CRYPTO">암호화폐</option><option value="GOLD">금현물</option>
+                      <option value="KR">한국주식</option><option value="ISA">한국주식(ISA)</option><option value="US">미국주식</option><option value="ETF">ETF</option><option value="GOLD">금현물</option>
                     </select>
                     <select value={hForm.stockType||"일반주식"} onChange={e=>setHForm(p=>({...p,stockType:e.target.value}))} style={{...S.inp,appearance:"none"}}>
                       <option value="일반주식">일반주식</option><option value="ETF">ETF</option><option value="리츠">리츠(REITs)</option><option value="우선주">우선주</option>
@@ -7479,7 +7523,7 @@ ${analystSummary}
         {mainTab === "p3" && (() => {
           const isaHoldings = holdings.filter(h => h.market === "ISA");
           const isaPortfolio = isaHoldings.map(h => {
-            const p = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices.GOLD : null);
+            const p = holdingQuote(prices,h);
             const cur = "KRW";
             const price = p?.price ?? h.avgPrice;
             const value = price * h.quantity;
@@ -8136,7 +8180,7 @@ ${analystSummary}
             </div>
             <div style={S.card}>
               <div style={{fontSize:"17px",fontWeight:800,marginBottom:"4px",letterSpacing:"-0.03em"}}>💰 자산 총액 변화 <span style={{fontSize:"12px",color:"#64748b",fontWeight:700}}>{chartPortfolioLabel}</span></div>
-              <div style={{fontSize:"12px",color:"#475569",marginBottom:"12px"}}>KRW 환산 기준 · {chartPortfolioLabel}{rl?" · "+rl:""}</div>
+              <div style={{fontSize:"12px",color:"#475569",marginBottom:"12px"}}>KRW 환산 기준 · {chartPortfolioLabel}{rl?" · "+rl:""}{chartPortfolioKey==="p1"?" · P5 분리 전 코인 포함 가능":""}</div>
               {!hasData ? (
                 <div style={{textAlign:"center",padding:"40px",color:"#475569"}}><div style={{fontSize:"28px",marginBottom:"10px"}}>💰</div><div>해당 기간 데이터 없음</div></div>
               ) : (
@@ -8224,7 +8268,7 @@ ${analystSummary}
             )}
             {/* 입력 폼 */}
             {showForm==="t"&&(()=>{
-              const baseH = mainTab==="p1" ? holdings.filter(h=>h.market!=="ISA") : holdings2;
+              const baseH = mainTab==="p1" ? holdingsP1 : holdings2;
               const baseKeys = new Set(baseH.map(h=>tickerKey(h.ticker)));
               const closedOpts = [];
               (closedHoldings||[]).forEach(h=>{
@@ -8297,6 +8341,7 @@ ${analystSummary}
               const allH=[...holdings,...holdings2];
               const p1Tickers=new Set([...holdingsP1.map(h=>h.ticker),...(closedHoldings||[]).filter(h=>!h?.portfolio||h.portfolio==="p1").map(h=>h.ticker)]);
               const raw=[...trades].filter(isValidTradeRecord).filter(t=>{
+                if(mainTab==="p1"&&(t.market==="CRYPTO"||t.marketType==="CRYPTO"||t.portfolio==="p5"))return false;
                 if(t.source==="manual"&&(t.portfolio||"p1")===(mainTab==="p1"?"p1":"p2")) return true;
                 if(mainTab==="p1") return (t.portfolio==="p1"&&p1Tickers.has(t.ticker))||((!t.portfolio||t.portfolio==="p1")&&p1Tickers.has(t.ticker));
                 return t.portfolio==="p2"||(!t.portfolio&&holdings2.some(h=>h.ticker===t.ticker));
@@ -8775,12 +8820,14 @@ ${analystSummary}
 
 
 
+        {mainTab==="p5" && <CryptoPortfolio holdings={holdings} prices={prices} trades={trades}
+          onChange={setHoldings} onRefresh={fetchPrices} loading={loading} storageError={syncError} />}
         {/* ── RIA 탭 (포트폴리오4) ── */}
         {mainTab === "p4" && (()=>{
           // RIA 포트폴리오 계산
           const riaPortfolio = holdings4.map(h => {
-            const p = prices[h.ticker] || prices[h.ticker+".KS"] || prices[h.ticker+".KQ"] || (h.market==="GOLD" ? prices.GOLD : null);
-            const cur = h.market === "US" || (h.market === "ETF" && !/^[0-9]/.test(h.ticker)) ? "USD" : "KRW";
+            const p = holdingQuote(prices,h);
+            const cur = isUsdHolding(h) ? "USD" : "KRW";
             const price = p?.price ?? h.avgPrice;
             const value = price * h.quantity;
             const cost  = h.avgPrice * h.quantity;
@@ -9621,7 +9668,7 @@ ${analystSummary}
           const prevDateSnap = selIdx > 0 ? dailySnap[dates[selIdx-1]] : null;
           return (
             <div style={{display:"flex",flexDirection:"column",gap:"14px",paddingBottom:"20px"}}>
-              <div style={{fontSize:12,color:"#94a3b8",lineHeight:1.7}}>전체 계좌 기록은 업데이트 이후부터 저장됩니다. 이전 기록은 P1~P3 선택 시 구방식 표시로 확인할 수 있습니다. 날짜별 마지막 저장값 기준이며, 평가액 변동에는 매수·매도가 포함됩니다.</div>
+              <div style={{fontSize:12,color:"#94a3b8",lineHeight:1.7}}>전체 계좌 기록은 업데이트 이후부터 저장됩니다. P5 분리 전 P1 기록에는 코인이 포함될 수 있습니다. 과거 기록은 보존되며 P1 추이의 집계 기준이 달라집니다. 날짜별 마지막 저장값 기준이며, 평가액 변동에는 매수·매도가 포함됩니다.</div>
               {/* 캘린더 */}
               <div style={S.card}>
                 <div style={{display:"flex",flexDirection:"column",gap:"8px",marginBottom:"14px"}}>
@@ -9932,7 +9979,7 @@ ${analystSummary}
               {/* 전체 일별 히스토리 테이블 */}
               {dates.length>0&&(
                 <div style={S.card}>
-                  <div style={{fontSize:"14px",fontWeight:800,marginBottom:"10px"}}>📋 포트폴리오 일별 기록 · {calendarScope==="all"?"전체 P1~P4":calendarScope.toUpperCase()}</div>
+                  <div style={{fontSize:"14px",fontWeight:800,marginBottom:"10px"}}>📋 포트폴리오 일별 기록 · {calendarScope==="all"?"전체 P1~P5":calendarScope.toUpperCase()}</div>
                   <div style={{overflowX:"auto",maxHeight:"300px",overflowY:"auto"}}>
                     <table style={{width:"100%",borderCollapse:"collapse"}}>
                       <thead style={{position:"sticky",top:0,background:"rgba(15,23,42,0.96)"}}>
@@ -9977,10 +10024,11 @@ ${analystSummary}
           // 1) 포트폴리오 필터링 - 모든 종목을 KRW 기준으로 정규화
           // ⚠ holdings2는 raw 데이터(value/cost 없음). portfolio2를 써야 함.
           const allRows = [
-            ...portfolioAll.map(h => ({ ...h, _port: h.market === "ISA" ? "p3" : "p1",
+            ...portfolioAll.map(h => ({ ...h, _port: primaryScope(h),
               _value: toKRWLive(h.value, h.cur), _cost: toKRWLive(h.cost, h.cur) })),
             ...portfolio2.map(h => ({ ...h, _port: "p2",
               _value: toKRWLive(h.value, h.cur), _cost: toKRWLive(h.cost, h.cur) })),
+            ...portfolio4.map(h => ({...h,_port:"p4",_value:toKRWLive(h.value,h.cur),_cost:toKRWLive(h.cost,h.cur)})),
           ].filter(r => Number.isFinite(r._value) && Number.isFinite(r._cost)); // NaN 안전 필터
           const filtered = sectorPort === "all" ? allRows : allRows.filter(r => r._port === sectorPort);
 
@@ -10102,7 +10150,7 @@ ${analystSummary}
 
               {/* 포트폴리오 필터 */}
               <div style={{display:"flex",gap:"6px",flexWrap:"wrap"}}>
-                {[["all","전체","#6366f1"],["p1","P1","#10b981"],["p2","P2","#f59e0b"],["p3","P3","#06b6d4"]].map(([k,label,color])=>(
+                {[["all","전체","#6366f1"],["p1","P1","#10b981"],["p2","P2","#f59e0b"],["p3","P3","#06b6d4"],["p4","RIA","#34d399"],["p5","P5 코인","#a855f7"]].map(([k,label,color])=>(
                   <button key={k} onClick={()=>{setSectorPort(k);setSectorDrill(null);}} style={{
                     background: sectorPort===k ? `${color}33` : "rgba(255,255,255,0.04)",
                     border: sectorPort===k ? `1px solid ${color}88` : "1px solid rgba(255,255,255,0.08)",
@@ -10573,8 +10621,8 @@ ${analystSummary}
         {/* ──────────── 자산 시뮬레이터 ──────────── */}
         {mainTab === "simulator" && (() => {
           // 포트폴리오별 현재 평가금액 / 누적 수익률
-          const allCost = portfolioAll.reduce((s,h)=>s+toKRWLive(h.cost,h.cur),0) + total2Cost;
-          const allVal  = portfolioAll.reduce((s,h)=>s+toKRWLive(h.value,h.cur),0) + total2Val;
+          const allCost = portfolioAll.reduce((s,h)=>s+toKRWLive(h.cost,h.cur),0) + total2Cost + total4Cost;
+          const allVal  = portfolioAll.reduce((s,h)=>s+toKRWLive(h.value,h.cur),0) + total2Val + total4Val;
           const allRet  = allCost > 0 ? ((allVal - allCost) / allCost) * 100 : 0;
           const isaRows = portfolioAll.filter(h => h.market === "ISA");
           const isaCost = isaRows.reduce((s,h)=>s+h.cost,0);
@@ -10586,6 +10634,8 @@ ${analystSummary}
             p1:  { label:"P1",    color:"#10b981", value: totalVal,  ret: totalRet },
             p2:  { label:"P2",    color:"#f59e0b", value: total2Val, ret: total2Ret},
             p3:  { label:"P3",    color:"#06b6d4", value: isaVal,    ret: isaRet   },
+            p4:{label:"RIA",color:"#34d399",value:total4Val,ret:total4Ret},
+            p5:{label:"P5 코인",color:"#a855f7",value:total5Val,ret:total5Ret},
           };
           const cur = portMeta[simPortfolio];
 
@@ -11134,7 +11184,7 @@ ${analystSummary}
 
       {selectedStock && <StockDetail
         holding={selectedStock}
-        price={prices[selectedStock.ticker] || prices[selectedStock.ticker+".KS"] || prices[selectedStock.ticker+".KQ"] || (selectedStock.market==="GOLD" ? prices.GOLD : null)}
+        price={holdingQuote(prices,selectedStock)}
         onClose={()=>setSelectedStock(null)}
         isMobile={isMobile}
         trades={trades}
@@ -11154,7 +11204,9 @@ ${analystSummary}
           onEdit={h=>{
             const isP2=holdings2.some(x=>x.id===h.id);
             if(isP2){startEdit2(h);setMainTab("p2");setTab("portfolio");}
-            else{startEdit(holdings.find(x=>x.id===h.id)||h);setMainTab("p1");setTab("portfolio");}
+            else if(h._portfolio==="p4"||holdings4.some(x=>x.id===h.id)){startEdit4(h);setMainTab("p4");}
+            else if(h.market==="CRYPTO"){setMainTab("p5");}
+            else{startEdit(holdings.find(x=>x.id===h.id)||h);setMainTab(h.market==="ISA"?"p3":"p1");setTab("portfolio");}
             setSelectedAccount(null);
           }}
         />
