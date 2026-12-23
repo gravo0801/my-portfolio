@@ -1,3 +1,4 @@
+import {holdingQuote} from "./crypto-portfolio.js";
 // KRW mark-to-market performance of open holdings; excludes cash and realized P/L.
 const positive = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : null;
 export const isUsdHolding = h => h.market === 'US' || (h.market === 'ETF' && !/^(\d|.*\.(KS|KQ)$)/i.test(h.ticker || ''));
@@ -37,7 +38,7 @@ export function costBasis(h, trades = [], historicalRates = {}) {
 export function calculatePerformance(holdings, prices, fx, trades = [], historicalRates = {}) {
   const rows = holdings.filter(h => Number(h.quantity)>0).map(h => {
     const usd = isUsdHolding(h);
-    const quote = prices[h.ticker] || prices[h.ticker+'.KS'] || prices[h.ticker+'.KQ'];
+    const quote = holdingQuote(prices,h);
     const price = positive(quote?.price) || positive(h.avgPrice);
     const rate = usd ? positive(fx?.rate) : 1;
     const ambiguous = holdings.filter(other=>other.portfolio===h.portfolio && other.ticker===h.ticker && String(other.taxAccount||other.broker||'')===String(h.taxAccount||h.broker||'')).length>1;
@@ -60,9 +61,9 @@ export function calculatePerformance(holdings, prices, fx, trades = [], historic
 export function calendarSnapshot(snap, scope='all') {
   const metric = snap.fxPerformance?.[scope];
   if (metric) return {...snap,...metric,
-    ...Object.fromEntries(['totalValue','totalCost','totalPnl','returnRate','fxPnl'].map(key=>[key,Number.isFinite(metric[key])?metric[key]:null])),scope,basisVersion:2};
+    ...Object.fromEntries(['totalValue','totalCost','totalPnl','returnRate','fxPnl'].map(key=>[key,Number.isFinite(metric[key])?metric[key]:null])),scope,basisVersion:scope==="p1" && snap.p1ScopeVersion===2?3:2};
   // Legacy aggregate cannot be reconstructed: retain it only in explicitly labeled P1 view.
-  if (scope==='all' || scope==='p4') return null;
+  if (scope==='all' || scope==='p4' || scope==='p5') return null;
   const legacy = snap.portfolios?.[scope] || (scope==='p1' ? snap : null);
   return legacy ? {...snap,...legacy,scope,basisVersion:1} : null;
 }
