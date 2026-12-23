@@ -189,22 +189,7 @@ export default async function handler(req, res) {
     }
 
     if (requestedSyncKey) {
-      if (!applyApiSecurity(req, res, {
-        methods:["GET", "OPTIONS"],
-        rateLimit:{ key:"morning-report-legacy", windowMs:60_000, max:10 },
-      })) return;
-
-      const ymd = marketDate();
-      const user = await firebase(`users/${safeKey(requestedSyncKey)}`);
-      if (!user) return json(res, 404, { ok: false, error: "동기화 키에 해당하는 사용자를 찾을 수 없습니다." });
-
-      const result = await buildReport(requestedSyncKey, user, ymd);
-      return json(res, 200, {
-        ok: true,
-        market_session_date: ymd,
-        user: { syncKey: maskKey(requestedSyncKey), symbols: result.symbols, ok: result.ok },
-        report: result.report
-      });
+      return json(res, 403, { ok:false, error:"로그인 인증이 필요한 기능입니다." });
     }
 
     const cronAuth = cronAuthorization(req, secret);

@@ -53,11 +53,11 @@ test('null provider close is excluded', () => {
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
 const widgetSource=readFileSync(new URL('./morning-report-widget.js', import.meta.url),'utf8');
-function widgetHarness(fetcher, initial={pm_synckey:'test-only',pm_auth_mode:'legacy-key'}) {
+function widgetHarness(fetcher, initial={pm_synckey:'test-only',pm_sync_hash:'test-data'}) {
  const values=new Map(Object.entries(initial)), events={};
  const root={innerHTML:'',contains:()=>false,querySelector:()=>null};
  const context={Intl,Date,Number,Map,Promise,AbortSignal,fetch:fetcher,setTimeout:()=>0,setInterval:()=>0,
-  window:{localStorage:{getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)},addEventListener:(k,f)=>events[k]=f},
+  window:{firebaseAuth:{currentUser:()=>true,getIdToken:async()=>"mock"},localStorage:{getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)},addEventListener:(k,f)=>events[k]=f},
   document:{visibilityState:'visible',activeElement:null,getElementById:id=>id==='morning-report-root'?root:id==='morning-report-style'?{}:null,
    addEventListener(){},removeEventListener(){},querySelectorAll:()=>[]}};
  vm.createContext(context);vm.runInContext(widgetSource+'\nthis.api={loadReport,panelHtml,chartPath,setOpen};',context);
@@ -66,7 +66,7 @@ function widgetHarness(fetcher, initial={pm_synckey:'test-only',pm_auth_mode:'le
 const reportFixture={schema_version:2,market_session_date:'2026-10-22',total_change:24,total_change_pct:12,per_symbol_metrics:[],provider_status:{ok:true}};
 test('widget ignores stale response after logout',async()=>{
  let resolve;const h=widgetHarness(()=>new Promise(r=>resolve=r));const first=h.api.loadReport({force:true});
- h.values.clear();await h.api.loadReport({force:true});resolve({ok:true,json:async()=>({ok:true,report:reportFixture})});await first;
+ await new Promise(r=>setImmediate(r));h.values.clear();await h.api.loadReport({force:true});resolve({ok:true,json:async()=>({ok:true,report:reportFixture})});await first;
  assert.equal(h.root.innerHTML,'');
 });
 test('widget keeps previous report when refresh fails and displays retry status',async()=>{

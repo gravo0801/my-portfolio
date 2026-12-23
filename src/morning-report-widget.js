@@ -253,10 +253,11 @@ async function loadReport({ force = false, retry = false } = {}) {
         if (cached?.schema_version === 2) render(cached);
       } catch { /* The authenticated API below is the source of truth. */ }
     }
-    const token = legacy ? null : await getFirebaseIdToken();
+    if (legacy) throw new Error("아침 리포트를 새로 받으려면 인증된 계정으로 연결해 주세요.");
+    const token = await getFirebaseIdToken();
     if (!active()) return;
-    if (!legacy && !token) throw new Error("로그인 연결을 확인한 후 다시 시도해 주세요.");
-    const response = await fetch(`/api/cron/morning-report?${legacy ? "syncKey" : "dataKey"}=${encodeURIComponent(legacy ? syncKey : dataKey)}`, {
+    if (!token) throw new Error("로그인 연결을 확인한 후 다시 시도해 주세요.");
+    const response = await fetch(`/api/cron/morning-report?dataKey=${encodeURIComponent(dataKey)}`, {
       cache: "no-store", headers: token ? { Authorization: `Bearer ${token}` } : {}, signal: AbortSignal.timeout(60_000)
     });
     const data = await response.json().catch(() => ({}));

@@ -8,7 +8,7 @@ export default function FxPerformanceCard({metric,fx,onSave,scope,onScope,allowI
   return <section style={{background:'rgba(255,255,255,0.05)',border:'1px solid #334155',borderRadius:14,padding:18}}>
     <h3 style={{margin:'0 0 12px'}}>환차손익 포함 · 원화 평가수익률</h3>
     <label>계좌 범위 <select aria-label="수익률 계좌 범위" value={scope} onChange={e=>onScope(e.target.value)} style={{padding:8,background:'#1e293b',color:'white',borderRadius:6}}>
-      {[['all','전체 P1~P4'],['p1','P1 일반'],['p2','P2 절세'],['p3','P3 ISA'],['p4','P4 RIA']].map(([v,l])=><option key={v} value={v}>{l}</option>)}
+      {[['all','전체 P1~P5'],['p1','P1 일반'],['p2','P2 절세'],['p3','P3 ISA'],['p4','P4 RIA'],['p5','P5 가상자산']].map(([v,l])=><option key={v} value={v}>{l}</option>)}
     </select></label>
     <div style={{display:'grid',gridTemplateColumns:'repeat(2,minmax(0,1fr))',gap:12,marginTop:16}}>
       {[['총 평가금액',money(metric.totalValue)],['원화 취득원가',money(metric.totalCost)],['평가수익금',money(metric.totalPnl)],['원화 평가수익률',Number.isFinite(metric.returnRate)?(metric.returnRate>=0?'+':'')+metric.returnRate.toFixed(2)+'%':metric.rows.length===0?'보유자산 없음':'자료 확인 필요'],['환차손익',money(metric.fxPnl)]].map(([l,v])=><div key={l}><div style={{fontSize:12,color:'#94a3b8'}}>{l}</div><strong style={{fontSize:18,overflowWrap:'anywhere'}}>{v}</strong></div>)}
